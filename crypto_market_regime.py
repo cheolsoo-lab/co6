@@ -42,7 +42,7 @@ except ImportError:
 # 0. 설정
 # --------------------------------------------------------------------------
 
-APP_VERSION = "2026-11-19 v35.1"          # 화면·검증 결과에 표시 — 새 파일이 반영됐는지 확인용
+APP_VERSION = "2026-11-26 v35.2"          # 화면·검증 결과에 표시 — 새 파일이 반영됐는지 확인용
 EXCHANGES = ["bitget", "okx", "binance"]          # 앞쪽일수록 우선 사용(Bitget = 실제 거래 거래소). 일부 거래소는 서버 지역에 따라 차단될 수 있음
 QUOTE = "USDT"
 TOP_N_BY_VOLUME = 100                             # 스캔 코인 수 = 합산 거래량 순위 상위 N개 (2년 검증: 1~100위 모든 구간 플러스)
@@ -96,11 +96,18 @@ OLD_EXIT_TRACK_FILE = "old_exit_tracking.json"
 OLD_EXIT_REVIEW_N = 100
 OLD_EXIT_REVERT_R = -0.20
 # 새로 넣은 매매법은 위험 절반으로 시작 → 실전 추적 30건 평균이 플러스(기준선 안)면 자동으로 정상 위험
-NEW_FAMILY_RISK = {"돌파 후 되돌림": 0.5, "위치 다이버전스": 0.5}
+# v35.2: 돌파 후 되돌림은 '실전 30건 전 절반'을 없앰(사용자 결정 2026-11-26 — 5년 근거로 바로 판단, 아래 FAMILY_KELLY)
+NEW_FAMILY_RISK = {"위치 다이버전스": 0.5}
 # v30.3: 승격 없이 고정하는 위험 비중. 추세 눌림목은 거래당 수익(+0.21~0.34R)이 박스 돌파·되돌림(+0.57~1.36R)보다 작아,
 # 5년·3자료(Bitget 선물·현물·Binance 선물)×2사이클 계좌 모의에서 ½로 두는 쪽이 전 신호 6칸 모두 연수익÷낙폭이 높았음
 # (균등 1·1·1 대비, 2026-10-14 검증) → 실전 30건 뒤에도 1로 올리지 않음
 FIXED_FAMILY_RISK = {"추세 눌림목": 0.5}
+# v35.2 ⚖️ 유형별 켈리 비중(사용자 결정 2026-11-26, rk_prereg 통과 · 별도 검토 재현):
+#   비중 ∝ 평균R ÷ R분산(다른 자료에서 추정 — Bitget엔 Binance 현물 5년 값), 평균 1로 맞춤. 위 고정 비중(눌림목 ½) 위에 곱함.
+#   같은 낙폭 연수익 8칸(Bitget·Binance × 2021-10~23·2024~ × 전 시각·수동) 모두 개선: 전 시각 Bitget +59 → +64% · +149 → +162%,
+#   Binance +38 → +45% · +151 → +165%. 지금까지(되돌림 ½ 시작)와 비교하면 Bitget +45 → +64% · +127 → +162%.
+FAMILY_KELLY_ON = True
+FAMILY_KELLY = {"돌파": 1.05, "돌파 후 되돌림": 1.39, "추세 눌림목": 0.93}
 # v31 🧪 빗각 지지 롱(시험 운용) — 2026-10-17 사용자 차트 방식 빗각 5년 검증(diag4):
 #   일봉 꼭짓점 좌우 10일, 상승 각도 = 주요 저점 A → A~다음 주요 고점 사이 몸통이 가장 큰 양봉의 고가, 그 각도를 B 뒤 확정된
 #   주요 꼭짓점 최근 6곳에 평행 복사. 직전 종가는 선 위 · 저가가 선 + 0.5 일봉 ATR 안 · 종가 선 위 · 종가 > 200일 평균 → 09시 시장가.
@@ -1364,6 +1371,7 @@ class CoinSetup:
     funding_f3: Optional[float] = None  # v35: 신호 봉 마감까지 최근 3일 펀딩 평균(8시간 기준 연환산, 0.2 = 20%)
     funding_crowd: bool = False         # v35: 내 방향으로 펀딩 쏠림(롱 > +20% · 숏 < -20%)
     funding_half: bool = False          # v35: 펀딩 쏠림 — 위험 ½
+    kelly_w: float = 1.0                # v35.2: 유형별 켈리 비중
     already_tracked: str = ""           # v30.2: 같은 코인·방향 추적 기록이 진행 중이면 그 설명
     opposite_tracked: str = ""          # v32.5: 같은 코인·반대 방향 추적 기록이 진행 중이면 그 설명 (코인당 한 포지션 → 새 추천 건너뜀)
     vol_skip: bool = False              # v32.9: 추세 눌림목 × 흔들림 상위 1/3 → 건너뜀
@@ -4265,8 +4273,12 @@ def tracking_summary(tracks: List[Dict], ref: Optional[Dict] = None) -> tuple:
             row["단계"] = up_ if family_promoted(tracks, ref, fam) else f"🧪 시험 운용(리스크 ¼, {len(closed)}/30건)"
         elif fam in FIXED_FAMILY_RISK:
             row["단계"] = f"📉 위험 {FIXED_FAMILY_RISK[fam]:g}배 고정(5년 검증)"
+            if FAMILY_KELLY_ON and fam in FAMILY_KELLY:
+                row["단계"] += f" × ⚖️ 켈리 {FAMILY_KELLY[fam]:g}"
         elif fam in NEW_FAMILY_RISK:
             row["단계"] = "✅ 정상 리스크" if family_promoted(tracks, ref, fam) else f"🌱 위험 절반으로 시작({len(closed)}/30건)"
+        elif FAMILY_KELLY_ON and fam in FAMILY_KELLY:
+            row["단계"] = f"⚖️ 켈리 비중 {FAMILY_KELLY[fam]:g}배(5년 검증)"
         rows.append(row)
         if h:
             exp = f", 과거 검증 예상 {h['expected']:+.2f}R" if h.get("expected") is not None else ""
@@ -4483,6 +4495,9 @@ def run_analysis(risk_cfg: Optional[RiskConfig] = None, progress_cb=None) -> Dic
         elif fam in NEW_FAMILY_RISK and not promoted.get(fam):   # v27 새 매매법: 실전 30건 확인 전까지 위험 절반
             x.half_start = True
             x.risk_mult *= NEW_FAMILY_RISK[fam]
+        if FAMILY_KELLY_ON and fam in FAMILY_KELLY:            # v35.2: 유형별 켈리 비중(사용자 결정)
+            x.kelly_w = FAMILY_KELLY[fam]
+            x.risk_mult *= FAMILY_KELLY[fam]
         cm_ = calendar_risk_mult(x)                            # v32.1: 일요일 진입 위험 ½(사용자 결정)
         if cm_ != 1.0:
             x.sunday_half = True
@@ -4583,7 +4598,9 @@ def run_analysis(risk_cfg: Optional[RiskConfig] = None, progress_cb=None) -> Dic
             "direction": direction, "event_drift": event_drift, "market_chop": chop_info,
             "trial": {fam: ("승격" if promoted.get(fam) else "시험 운용") for fam in TRIAL_FAMILIES},
             "new_families": {**{fam: ("정상 위험" if promoted.get(fam) else "위험 절반") for fam in NEW_FAMILY_RISK},
-                             **{fam: f"위험 {v:g}배 고정" for fam, v in FIXED_FAMILY_RISK.items()}},
+                             **{fam: f"위험 {v:g}배 고정" for fam, v in FIXED_FAMILY_RISK.items()},
+                             **({fam: (f"위험 {FIXED_FAMILY_RISK[fam]:g}배 × 켈리 {w:g}" if fam in FIXED_FAMILY_RISK else f"켈리 {w:g}배")
+                                 for fam, w in FAMILY_KELLY.items()} if FAMILY_KELLY_ON else {})},
             "macro_filter": macro_info,
             "risk_cfg": risk_cfg, "asof": pd.Timestamp.now(), "asof_utc": utc_now(),
             "timeframe": TIMEFRAME, "filter_stats": stats}

@@ -93,6 +93,18 @@ CSS = """
 .tag{font-size:.72rem;padding:1px 8px;border-radius:999px;background:rgba(245,158,11,.22)}
 .sub{opacity:.75;font-size:.82rem;margin:3px 0 8px}
 .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.lad{margin:6px 0 4px;border-radius:12px;overflow:hidden;border:1px solid rgba(128,128,128,.25)}
+.lr{display:grid;grid-template-columns:7.2em 1fr auto;gap:2px 8px;padding:7px 10px;align-items:baseline}
+.lr+.lr{border-top:1px dashed rgba(128,128,128,.3)}
+.lr.tp{background:rgba(22,163,74,.10)}.lr.sl{background:rgba(220,38,38,.10)}.lr.en{background:rgba(59,130,246,.08)}
+.lr .ll{font-weight:700;font-size:.84rem}.lr .lp{font-weight:800;font-size:1.02rem}
+.lr .lm{font-size:.84rem;text-align:right;font-weight:700}.lr.tp .lm{color:#16a34a}.lr.sl .lm{color:#dc2626}
+.lr .lc{font-size:.74rem;opacity:.7;margin-left:4px;font-weight:600}
+.lr .ln{grid-column:1/-1;font-size:.76rem;opacity:.85}
+.steps{margin:6px 0 2px 1.1em;padding:0;font-size:.82rem;line-height:1.55}
+.steps li{margin:1px 0;font-size:.82rem !important;line-height:1.5 !important}.steps b{font-weight:800}
+.chipline{font-size:.76rem;opacity:.8;margin:2px 0 4px}
+details.more{margin-top:6px;font-size:.8rem}details.more summary{cursor:pointer;opacity:.8;font-weight:650}
 .grid div{background:rgba(128,128,128,.11);border-radius:10px;padding:6px 8px}
 .k{display:block;font-size:.68rem;opacity:.7}
 .v{display:block;font-weight:650;font-size:.9rem;word-break:break-all}
@@ -362,6 +374,9 @@ def order_memo(setup, sizing: Dict, lev: int) -> str:
          else f"목표1: {fmt_price(setup.tp1 * m)}  /  목표2(참고): {fmt_price(setup.tp2 * m)}"),
         f"청산: {exit_plan_text(setup, m)}",
         f"수량: {sizing['size'] / m:.4f}  (명목 ${fmt_money(sizing['notional'])})",
+    ] + ([f"불타기: 목표1 {fmt_price(setup.tp1 * m)} 역지정가 {'매수' if side == 'long' else '매도'}, 수량 {sizing['size'] * PYRAMID_SIZE / m:.4f}"]
+         if setup.tp1 and setup.tp1 > 0 and pyramid_line(setup) else []) + ([f"트레일링: 활성화 {fmt_price(setup.tp1 * m)}, 되돌림 {trail_callback_pct(setup):.2f}%"]
+         if trail_callback_pct(setup) else []) + [
         f"레버리지 상한 가이드: {lev}배 이하 (격리)",
     ] + [f"실행: {x}" for x in exec_rules(setup)]
     if m > 1:
@@ -498,6 +513,103 @@ def _hold_text(bars: int) -> str:
     return f"{d:g}일" if d >= 1 else f"{bars}봉"
 
 
+def trail_callback_pct(setup) -> Optional[float]:
+    """거래소 트레일링 주문 되돌림 %(활성화 가격 = 목표1 기준) — exec_rules와 같은 계산."""
+    from crypto_market_regime import exit_of  # 지연 임포트
+    tp_ = getattr(setup, "tp1", None)
+    if not tp_ or tp_ <= 0 or not getattr(setup, "atr", 0):
+        return None
+    return exit_of(setup)[1] * setup.atr / tp_ * 100
+
+
+def ladder_html(setup, sizing: Dict) -> str:
+    """v35.2 실전 관리용 가격 사다리: 목표1(불타기·본전 이동) / 진입 / 손절을 가격 순서대로, 진입가 대비 %와 손익 금액까지.
+    롱은 위가 목표1, 숏은 위가 손절. 1000배 표기 선물은 가격 ×배수 · 수량 ÷배수."""
+    from crypto_market_regime import exit_of  # 지연 임포트
+    e = html.escape
+    lg = side_info(setup.bias)[0] == "long"
+    mkt = entry_label(setup) == "진입(시장가)"
+    m = int(getattr(setup, "perp_mult", 1) or 1)
+    px = market_price(setup); sl = float(setup.sl); tp = float(setup.tp1) if setup.tp1 else 0.0
+    q = float(sizing.get("size") or 0.0); risk_amt = float(sizing.get("risk_amount") or 0.0)
+    dist = abs(px - sl)
+    frac, trail_k, _ = exit_of(setup)
+    pct = lambda x: f"{(x - px) / px * 100:+.1f}%" if px else ""
+    tp_ok = tp > 0
+    pyr = tp_ok and pyramid_line(setup) is not None
+    rows = []
+    if tp_ok:
+        r1 = abs(tp - px) / dist if dist > 0 else 0.0
+        note = ["닿으면 손절을 진입가(본전)로"]
+        if frac <= 0:
+            note.append(f"이후 {'최고가 −' if lg else '최저가 +'} {trail_k:g} ATR 추적")
+        if pyr:
+            note.append(f"➕ 불타기 {PYRAMID_SIZE:g}배({q * PYRAMID_SIZE / m:.4f}개)")
+        rows.append(("tp", "🎯 목표1", fmt_price(tp * m), pct(tp), f"+${fmt_money(r1 * risk_amt)} (+{r1:.1f}R)", " · ".join(note)))
+    else:
+        rows.append(("tp", "🎯 목표1", "도달 불가", "", "", "목표1이 0 아래 — 손절·보유 기한으로만 정리"))
+    rows.append(("en", "▶ 진입 " + ("시장가" if mkt else "지정가"), fmt_price(px * m), "",
+                 f"{q / m:.4f}개", f"명목 ${fmt_money(sizing.get('notional', 0.0))}"))
+    rows.append(("sl", "🛑 손절", fmt_price(sl * m), pct(sl), f"−${fmt_money(risk_amt)} (−1R)", "전량 손절 주문(물타기·손절 옮기기 없음)"))
+    order = rows if lg else rows[::-1]
+    body = "".join(f'<div class="lr {c}"><span class="ll">{e(l)}</span><span class="lp">{e(pv)}'
+                   f'<span class="lc">{e(pc)}</span></span><span class="lm">{e(mo)}</span><div class="ln">{e(n)}</div></div>'
+                   for c, l, pv, pc, mo, n in order)
+    return f'<div class="lad">{body}</div>'
+
+
+def order_steps_html(setup, sizing: Dict, lev: int) -> str:
+    """v35.2 주문 순서 체크리스트(정확한 가격·수량)."""
+    import pandas as pd  # 지연 임포트
+    from crypto_market_regime import exit_of, TIMEFRAME  # 지연 임포트
+    e = html.escape
+    lg = side_info(setup.bias)[0] == "long"
+    mkt = entry_label(setup) == "진입(시장가)"
+    m = int(getattr(setup, "perp_mult", 1) or 1)
+    px = market_price(setup); q = float(sizing.get("size") or 0.0)
+    tp = float(setup.tp1) if setup.tp1 else 0.0
+    frac, trail_k, hold_bars = exit_of(setup)
+    cb = trail_callback_pct(setup)
+    hold_days = int(round(hold_bars * pd.Timedelta(TIMEFRAME) / pd.Timedelta("1D")))
+    now_kst = pd.Timestamp.now(tz="UTC").tz_localize(None) + pd.Timedelta(hours=9)
+    st_ = []
+    st_.append(f"<b>{'시장가' if mkt else '지정가'} {'롱' if lg else '숏'} {q / m:.4f}개</b> (명목 ${fmt_money(sizing.get('notional', 0.0))} · 격리 {lev}배 이하)")
+    st_.append(f"<b>손절 주문 {fmt_price(float(setup.sl) * m)}</b> 전량 — 맞으면 −${fmt_money(sizing.get('risk_amount', 0.0))}")
+    if tp > 0 and frac <= 0 and cb:
+        st_.append(f"<b>트레일링 주문</b> 전량 — 활성화 {fmt_price(tp * m)} · 되돌림 {cb:.2f}%")
+    if tp > 0 and pyramid_line(setup):
+        st_.append(f"<b>불타기 역지정가 {'매수' if lg else '매도'} {fmt_price(tp * m)} · {q * PYRAMID_SIZE / m:.4f}개</b> "
+                   "— 체결되면 추가분도 같은 트레일링으로")
+    if tp > 0:
+        st_.append(f"목표1 {fmt_price(tp * m)} 닿으면 <b>손절 주문을 {fmt_price(px * m)}(본전)로</b> 옮기기")
+    st_.append(f"<b>{(now_kst + pd.Timedelta(days=hold_days)):%m-%d}</b>까지 안 끝나면 그 봉 종가에 정리(최대 {hold_days}일)")
+    return '<ol class="steps">' + "".join(f"<li>{x}</li>" for x in st_) + "</ol>"
+
+
+def held_row(t: Dict) -> Dict:
+    """v35.2 보유 중 포지션 한 줄 요약(표) — 지금 손절선·목표1·불타기 상태·남은 기간."""
+    lv = t.get("live") or {}
+    m = float(t.get("mult") or 1)
+    p = lambda x: fmt_price(None if x is None else float(x) * m)
+    long_ = t.get("direction") == "long"
+    coin = t["symbol"].split("/")[0] if m == 1 else f"{int(m)}{t['symbol'].split('/')[0]}"
+    if not lv:
+        return {"코인": coin, "방향": "롱" if long_ else "숏", "진입": "-", "지금": "-", "R": None,
+                "지금 손절선": "-", "목표1": "-", "불타기": "-", "남은 기간": "-"}
+    stage = lv.get("stage", 0)
+    no_tp = lv.get("tp1") is not None and float(lv["tp1"]) <= 0
+    pyr = lv.get("pyramid") or {}
+    pyr_s = ("-" if no_tp else "대기(목표1 주문)" if pyr.get("first_idx") is None
+             else "✅ 방금 도달" if pyr.get("now") else "도달함")
+    left = max(0, lv.get("hmax", 0) - lv.get("held", 0))
+    rn = lv.get("R_now")
+    return {"코인": coin, "방향": "롱" if long_ else "숏", "진입": p(lv.get("entry")), "지금": p(lv.get("last_close")),
+            "R": None if rn is None else round(float(rn), 2),
+            "지금 손절선": p(lv.get("sl") if stage == 0 else lv.get("stop_next")) + ("" if stage == 0 else " (추적)"),
+            "목표1": "도달 불가" if no_tp else ("도달 ✅" if stage > 0 else p(lv.get("tp1"))),
+            "불타기": pyr_s, "남은 기간": f"{left * 4 / 24:.1f}일"}
+
+
 def card_html(setup, sizing: Dict, risk_pct: float, over_limit: bool = False) -> str:
     side, side_kr, sub = side_info(setup.bias)
     mkt = entry_label(setup) == "진입(시장가)"
@@ -545,7 +657,7 @@ def card_html(setup, sizing: Dict, risk_pct: float, over_limit: bool = False) ->
     def cell(k: str, v: str, cls: str = "") -> str:
         return f'<div><span class="k">{e(k)}</span><span class="v {cls}">{e(v)}</span></div>'
 
-    grid = "".join([
+    grid_old = "".join([
         cell("현재가", fmt_price(setup.current_price)),
         cell(entry_label(setup), fmt_price(setup.entry_price)),
         cell("손절", fmt_price(setup.sl), "sl"),
@@ -554,14 +666,27 @@ def card_html(setup, sizing: Dict, risk_pct: float, over_limit: bool = False) ->
          else cell("목표2(참고)", fmt_price(setup.tp2), "tp")),
         cell("손익비", f"{setup.rr_ratio:.2f}"),
     ])
-    foot = (f"수량 <b>{sizing['size']:.4f}</b> · 명목 ${fmt_money(sizing['notional'])} · "
+    mf_ = int(getattr(setup, "perp_mult", 1) or 1)
+    foot = (f"수량 <b>{sizing['size'] / mf_:.4f}</b>{'(선물 표기)' if mf_ > 1 else ''} · 명목 ${fmt_money(sizing['notional'])} · "
             f"손절 시 손실 ${fmt_money(sizing['risk_amount'])} (계좌의 {risk_pct:g}%)<br>"
             f"레버리지 상한 가이드 <b>{lev}배 이하</b> (격리마진)")
-    plan = (f'<div class="plan">🧭 청산: {e(exit_plan_text(setup))}'
-            + "".join(f"<br>📅 {e(x)}" for x in exec_rules(setup)) + "</div>")
+    plan = (f'<details class="more"><summary>📖 청산·실행 규칙 자세히</summary><div class="plan">🧭 청산: {e(exit_plan_text(setup))}'
+            + "".join(f"<br>📅 {e(x)}" for x in exec_rules(setup)) + "</div></details>")
+    mm_ = int(getattr(setup, "perp_mult", 1) or 1)
+    chips_ = [f"현재가 {fmt_price(setup.current_price * mm_)}"]
+    if mkt and abs(market_price(setup) - setup.entry_price) > 1e-12:
+        chips_.append(f"신호 때 {fmt_price(setup.entry_price * mm_)}")
+    chips_.append(f"손익비 {setup.rr_ratio:.2f}")
+    if exit_of(setup)[0] > 0 and getattr(setup, "tp2", None):
+        chips_.append(f"목표2(참고) {fmt_price(setup.tp2 * mm_)}")
+    kw_ = getattr(setup, "kelly_w", 1.0) or 1.0
+    if kw_ != 1.0:
+        chips_.append(f"⚖️ 켈리 ×{kw_:g}")
+    grid = (f'<div class="chipline">{e(" · ".join(chips_))}</div>' + ladder_html(setup, sizing)
+            + order_steps_html(setup, sizing, lev))
     m = int(getattr(setup, "perp_mult", 1) or 1)
-    perp_note = (f'<div class="perp">Bitget 선물 표기 <b>{e(perp_name(setup))}</b> — 선물 주문 가격은 아래 값 ×{m:,} '
-                 f'(주문 메모에는 환산해서 적었어요)</div>') if m > 1 else ""
+    perp_note = (f'<div class="perp">Bitget 선물 표기 <b>{e(perp_name(setup))}</b> — 카드의 가격(×{m:,})·수량(÷{m:,})은 '
+                 f'선물 주문 기준으로 환산해서 적었어요</div>') if m > 1 else ""
     if over_limit:
         warn += '<div class="over">⛔ 총 리스크 상한 초과 — 지금은 참고만 (보유 포지션이 정리되면 검토)</div>'
     if sizing.get("capped"):
@@ -580,8 +705,11 @@ def card_html(setup, sizing: Dict, risk_pct: float, over_limit: bool = False) ->
         warn += (f'<div class="over">✅ {fam_} 승격 — 실전 30건 확인을 통과했지만 5년 계좌 모의를 0.5배로 해서 '
                  f'위험 {setup.fixed_risk:g}배까지만 써요. 수량은 이미 낮춰서 계산했어요</div>')
     elif getattr(setup, "fixed_risk", None):
-        warn += (f'<div class="over">📉 추세 눌림목은 위험 {setup.fixed_risk:g}배로 고정이에요 — 거래당 수익이 박스 돌파·되돌림보다 작아, '
-                 '5년 검증에서 비중을 낮춘 쪽이 계좌 효율(연수익÷낙폭)이 더 좋았어요. 수량은 이미 낮춰서 계산했어요</div>')
+        kw2_ = getattr(setup, "kelly_w", 1.0) or 1.0
+        warn += (f'<div class="over">📉 추세 눌림목은 위험 {setup.fixed_risk:g}배 고정'
+                 + (f' × 켈리 {kw2_:g}' if kw2_ != 1.0 else '') +
+                 ' — 거래당 수익이 박스 돌파·되돌림보다 작아, 5년 검증에서 비중을 낮춘 쪽이 계좌 효율(연수익÷낙폭)이 더 좋았어요. '
+                 '수량은 이미 낮춰서 계산했어요</div>')
     if getattr(setup, "sunday_half", False):
         warn += ('<div class="over">🗓 일요일 진입 — 5년 검증에서 일요일에 들어간 박스 돌파·되돌림·눌림목은 손절이 잦아'
                  '(72~76%, 다른 날 56~58%) 거래당 손해였어요. 조용한 일요일 변동폭으로 잡은 손절이 월요일 오전 변동성에 걸리기 쉬워 '
@@ -635,8 +763,8 @@ def card_html(setup, sizing: Dict, risk_pct: float, over_limit: bool = False) ->
             f'<span class="sym">{e(setup.symbol)}</span>{tags}</div>'
             f'<div class="status">{s_icon} {e(s_label)}</div>{perp_note}'
             f'<div class="sub">{e(sub)} · {e(stats)}</div>'
-            f'<div class="grid">{grid}</div>'
-            f'{plan}<div class="foot">{foot}</div>{warn}</div>')
+            f'{grid}'
+            f'<div class="foot">{foot}</div>{plan}{warn}</div>')
 
 
 BIG_FLOW = {"uptrend": "상승 쪽", "downtrend": "하락 쪽", "sideways": "중립"}
