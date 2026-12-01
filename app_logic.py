@@ -105,6 +105,20 @@ CSS = """
 .steps li{margin:1px 0;font-size:.82rem !important;line-height:1.5 !important}.steps b{font-weight:800}
 .chipline{font-size:.76rem;opacity:.8;margin:2px 0 4px}
 details.more{margin-top:6px;font-size:.8rem}details.more summary{cursor:pointer;opacity:.8;font-weight:650}
+.famt{font-size:.8rem;opacity:.75;margin-left:6px}
+.tpact{font-size:.82rem;margin:4px 2px 2px;font-weight:600}
+.szl{font-size:.82rem;margin:2px 2px 4px}
+.flags{margin:2px 0}.fl{display:inline-block;font-size:.72rem;padding:1px 7px;margin:2px 4px 0 0;border-radius:999px;
+ background:rgba(128,128,128,.14)}.fl.crit{background:rgba(220,38,38,.16);color:#b91c1c;font-weight:700}
+.tags2{margin:4px 0}
+.hc{border:1px solid rgba(128,128,128,.25);border-left:5px solid #888;border-radius:12px;padding:9px 11px;margin:8px 0}
+.hc.long{border-left-color:#16a34a}.hc.short{border-left-color:#dc2626}
+.hc-h{display:flex;justify-content:space-between;align-items:baseline;font-size:.95rem}
+.hpl{font-weight:800}.hpl.pos{color:#16a34a}.hpl.neg{color:#dc2626}
+.hact{margin:5px 0 6px;padding:5px 8px;border-radius:8px;background:rgba(128,128,128,.10);font-size:.86rem;font-weight:650}
+.hact.need{background:rgba(250,204,21,.30)}
+.hg{display:grid;grid-template-columns:1fr 1fr;gap:5px 10px}.hg .k{display:block;font-size:.7rem;opacity:.7}
+.hg .v{font-size:.85rem;font-weight:700}.hg .v.sl{color:#dc2626}.hg .v.tp{color:#16a34a}
 .grid div{background:rgba(128,128,128,.11);border-radius:10px;padding:6px 8px}
 .k{display:block;font-size:.68rem;opacity:.7}
 .v{display:block;font-weight:650;font-size:.9rem;word-break:break-all}
@@ -522,7 +536,7 @@ def trail_callback_pct(setup) -> Optional[float]:
     return exit_of(setup)[1] * setup.atr / tp_ * 100
 
 
-def ladder_html(setup, sizing: Dict) -> str:
+def ladder_html(setup, sizing: Dict, compact: bool = False) -> str:
     """v35.2 실전 관리용 가격 사다리: 목표1(불타기·본전 이동) / 진입 / 손절을 가격 순서대로, 진입가 대비 %와 손익 금액까지.
     롱은 위가 목표1, 숏은 위가 손절. 1000배 표기 선물은 가격 ×배수 · 수량 ÷배수."""
     from crypto_market_regime import exit_of  # 지연 임포트
@@ -553,7 +567,8 @@ def ladder_html(setup, sizing: Dict) -> str:
     rows.append(("sl", "🛑 손절", fmt_price(sl * m), pct(sl), f"−${fmt_money(risk_amt)} (−1R)", "전량 손절 주문(물타기·손절 옮기기 없음)"))
     order = rows if lg else rows[::-1]
     body = "".join(f'<div class="lr {c}"><span class="ll">{e(l)}</span><span class="lp">{e(pv)}'
-                   f'<span class="lc">{e(pc)}</span></span><span class="lm">{e(mo)}</span><div class="ln">{e(n)}</div></div>'
+                   f'<span class="lc">{e(pc)}</span></span><span class="lm">{e(mo)}</span>'
+                   + ("" if compact else f'<div class="ln">{e(n)}</div>') + '</div>'
                    for c, l, pv, pc, mo, n in order)
     return f'<div class="lad">{body}</div>'
 
@@ -610,6 +625,86 @@ def held_row(t: Dict) -> Dict:
             "불타기": pyr_s, "남은 기간": f"{left * 4 / 24:.1f}일"}
 
 
+def held_table(tracks: list, balance: float, risk_pct: float):
+    """v35.3 보유 포지션 관리표(수동 거래용) — 지금 걸어 둘 손절 주문·목표1·불타기·기한·지금 할 일.
+    반환: (DataFrame, 할 일 있는 행 표시 목록). 가격은 선물 표기(1000PEPE 등 ×배수), 수량은 지금 설정(계좌·위험%) 기준 추정."""
+    rows, need = [], []
+    now_kst = pd.Timestamp.now(tz="UTC").tz_localize(None) + pd.Timedelta(hours=9)
+    for t in tracks:
+        lv = t.get("live") or {}
+        m = float(t.get("mult") or 1)
+        p = lambda x: fmt_price(None if x is None else float(x) * m)
+        long_ = t.get("direction") == "long"; sg = 1 if long_ else -1
+        coin = t["symbol"].split("/")[0] if m == 1 else f"{int(m)}{t['symbol'].split('/')[0]}"
+        if not lv:
+            rows.append({"코인": coin, "방향": "롱" if long_ else "숏", "👉 지금 할 일": "계산 전 — 잠시 뒤 확인"}); need.append(False); continue
+        ent, last = float(lv["entry"]), float(lv["last_close"])
+        stage = lv.get("stage", 0); rn = lv.get("R_now")
+        no_tp = lv.get("tp1") is not None and float(lv["tp1"]) <= 0
+        stop = float(lv["sl"] if stage == 0 else lv.get("stop_next") or lv["sl"])
+        tp1 = float(lv["tp1"]) if lv.get("tp1") is not None else None
+        pyr = lv.get("pyramid") or {}
+        left = max(0, int(lv.get("hmax", 0)) - int(lv.get("held", 0)))
+        end_kst = now_kst + pd.Timedelta(hours=4 * left)
+        try:
+            end_kst = pd.Timestamp(lv["last_ts"]) + pd.Timedelta(hours=4 * (left + 1) + 9)
+        except Exception:
+            pass
+        rk = abs(float(t.get("entry") or ent) - float(t.get("sl") or lv["sl"]))
+        q = (balance * risk_pct / 100 * float(t.get("risk_mult") or 1.0) / rk / m) if rk > 0 and balance else None
+        pyr_on = not no_tp
+        if not pyr_on: pyr_s = "-"
+        elif pyr.get("first_idx") is None: pyr_s = f"대기 @{p(pyr.get('level', tp1))}"
+        elif pyr.get("now"): pyr_s = "✅ 방금 도달"
+        else: pyr_s = "도달함"
+        # 지금 할 일(급한 순)
+        if left <= 1: act = "⏰ 이번 봉 마감에 정리"
+        elif pyr.get("now"): act = f"➕ 불타기 체결 확인 · 추가분 손절 {p(pyr.get('add_stop') or stop)}"
+        elif stage >= 1: act = f"🛑 손절 {p(stop)}로 옮기기(트레일링 주문이면 그대로)"
+        elif left <= 6: act = f"⏰ 기한 임박 — {end_kst:%m-%d %H}시 정리"
+        elif rn is not None and rn <= -0.5: act = "손절 유지 · 물타기 금지"
+        elif tp1 and not no_tp and abs(tp1 - last) / last < 0.01: act = "🎯 목표1 임박 — 불타기·트레일링 주문 확인"
+        else: act = "그대로"
+        need.append(act != "그대로")
+        sl_s = p(stop) + (" 추적" if stage >= 1 else "") + f" ({(stop - last) / last * 100:+.1f}%)"
+        tp_s = ("도달 불가" if no_tp else "✅ 도달" if stage > 0 else f"{p(tp1)} ({(tp1 - last) / last * 100:+.1f}%)")
+        py_s = pyr_s + (f" · {q * PYRAMID_SIZE:.4f}개" if (q is not None and pyr_on and pyr.get("first_idx") is None) else "")
+        rows.append({
+            "👉 지금 할 일": act,
+            "코인": f"{coin} {'롱' if long_ else '숏'}",
+            "손익": (f"{rn:+.2f}R · {sg * (last - ent) / ent * 100:+.1f}%" if rn is not None else "-"),
+            "🛑 손절 주문": sl_s, "🎯 목표1": tp_s, "➕ 불타기": py_s,
+            "진입 → 지금": f"{p(ent)} → {p(last)}",
+            "수량": "-" if q is None else f"{q:.4f}",
+            "⏱ 기한": f"{end_kst:%m-%d %H}시 ({left * 4 / 24:.1f}일)",
+            "_long": long_, "_rn": rn})
+    order = sorted(range(len(rows)), key=lambda i: (not need[i], i))
+    return pd.DataFrame([rows[i] for i in order]), [need[i] for i in order]
+
+
+def held_cards_html(df: "pd.DataFrame", need: list) -> str:
+    """v35.3 휴대폰용 보유 포지션 카드(표와 같은 값): 지금 할 일 → 손절 주문 · 목표1 · 불타기 · 진입/지금 · 수량 · 기한."""
+    e = html.escape; out = []
+    for i, r in df.reset_index(drop=True).iterrows():
+        side = "long" if r.get("_long") else "short"
+        rn = r.get("_rn"); pl = "pos" if (rn is not None and rn == rn and rn > 0) else ("neg" if (rn is not None and rn == rn and rn < 0) else "")
+        cell = lambda k, v, c="": f'<div><span class="k">{e(k)}</span><span class="v {c}">{e(str(v))}</span></div>'
+        out.append(f'<div class="hc {side}"><div class="hc-h"><b>{e(str(r["코인"]))}</b><span class="hpl {pl}">{e(str(r.get("손익", "")))}</span></div>'
+                   f'<div class="hact{" need" if need[i] else ""}">👉 {e(str(r["👉 지금 할 일"]))}</div>'
+                   f'<div class="hg">{cell("🛑 손절 주문", r.get("🛑 손절 주문", "-"), "sl")}{cell("🎯 목표1", r.get("🎯 목표1", "-"), "tp")}'
+                   f'{cell("➕ 불타기", r.get("➕ 불타기", "-"))}{cell("진입 → 지금", r.get("진입 → 지금", "-"))}'
+                   f'{cell("수량(설정 기준)", r.get("수량", "-"))}{cell("⏱ 기한", r.get("⏱ 기한", "-"))}</div></div>')
+    return "".join(out)
+
+
+def held_detail_html(t: dict) -> str:
+    """보유 포지션 한 건의 자세한 할 일(접힘)."""
+    import re as _re
+    title, lines = held_position_card(t)
+    li = "".join(f"<li>{_re.sub(r'[*][*](.+?)[*][*]', r'<b>\1</b>', html.escape(x))}</li>" for x in lines)
+    return f'<details class="more"><summary>{html.escape(title)}</summary><ul class="steps">{li}</ul></details>'
+
+
 def card_html(setup, sizing: Dict, risk_pct: float, over_limit: bool = False) -> str:
     side, side_kr, sub = side_info(setup.bias)
     mkt = entry_label(setup) == "진입(시장가)"
@@ -628,7 +723,7 @@ def card_html(setup, sizing: Dict, risk_pct: float, over_limit: bool = False) ->
         tags += f'<span class="tag">{e(vt.replace("거래량 ", ""))}</span>'
     if getattr(setup, "counter_trend", False):
         tags += '<span class="tag ct">↔ 시장 역행</span>'
-    from crypto_market_regime import SETUP_FAMILY, exit_of  # 지연 임포트
+    from crypto_market_regime import SETUP_FAMILY, exit_of, TIMEFRAME  # 지연 임포트
     fam_ = SETUP_FAMILY.get(setup.bias, "")
     if fam_ in FAMILY_TAG:
         tags += f'<span class="tag lab">{e(FAMILY_TAG[fam_])}</span>'
@@ -758,13 +853,62 @@ def card_html(setup, sizing: Dict, risk_pct: float, over_limit: bool = False) ->
         warn += (f'<div class="over">↔️ 이 코인은 반대 방향 추천({e(setup.opposite_tracked)})이 아직 진행 중이에요 — '
                  '검증 규칙은 방향과 상관없이 코인당 한 포지션이라 이 추천은 건너뛰고 실전 추적에도 남지 않아요. '
                  '앞 포지션은 원래 손절·목표대로 두세요 (5년 검증에서 이런 경우는 자료마다 4~7번뿐이고, 무시·양쪽 보유·뒤집기의 결과 차이가 거의 없었어요)</div>')
+    # v35.3 간단 카드: 사다리(목표1·진입·손절) + 목표1에서 할 일 한 줄 + 수량 한 줄 + 짧은 표시들. 나머지는 '자세히'로 접음.
+    frac_, trail_k_, hold_bars_ = exit_of(setup)
+    tp_ok_ = bool(setup.tp1 and setup.tp1 > 0)
+    q_ = float(sizing.get("size") or 0.0) / mm_
+    act_ = []
+    if tp_ok_:
+        act_.append("손절 → 본전")
+        if pyramid_line(setup):
+            act_.append(f"➕ 불타기 {q_ * PYRAMID_SIZE:.4f}개")
+        cb_ = trail_callback_pct(setup)
+        if frac_ <= 0 and cb_:
+            act_.append(f"추적 시작(되돌림 {cb_:.2f}%)")
+    tp_line = (f'<div class="tpact">🎯 목표1 닿으면: {e(" · ".join(act_))}</div>' if act_ else "")
+    now_kst_ = pd.Timestamp.now(tz="UTC").tz_localize(None) + pd.Timedelta(hours=9)
+    hold_d_ = int(round(hold_bars_ * pd.Timedelta(TIMEFRAME) / pd.Timedelta("1D")))
+    size_line = (f'<div class="szl">명목 ${fmt_money(sizing["notional"])} · 손절 시 −${fmt_money(sizing["risk_amount"])}(계좌 {risk_pct:g}%) · '
+                 f'레버리지 ≤ {lev}배(격리) · 기한 {(now_kst_ + pd.Timedelta(days=hold_d_)):%m-%d}</div>')
+    crit, soft = [], []
+    if over_limit: crit.append("⛔ 리스크 상한 초과 — 참고만")
+    if status == "chase": crit.append("⏳ 신호 가격에서 멀어짐")
+    el_ = elapsed_note(setup)
+    if el_ and el_[1] in ("warn", "stop"): crit.append("⏱ 진입 시간 " + ("지남" if el_[1] == "stop" else "늦음"))
+    if getattr(setup, "already_tracked", ""): crit.append("📌 같은 코인 진행 중")
+    if getattr(setup, "opposite_tracked", ""): crit.append("↔️ 반대 방향 진행 중 — 건너뛰기")
+    if "🪙" in warn: crit.append("🪙 최소 주문 미달")
+    if getattr(setup, "event_note", ""): crit.append("📅 큰 발표 — ½")
+    if getattr(setup, "health", "") == "caution": soft.append("🛡 자동 방어")
+    if getattr(setup, "trial", False): soft.append("🧪 시험 운용")
+    if getattr(setup, "fixed_risk", None) and fam_ == "추세 눌림목": soft.append("½ 눌림목")
+    if getattr(setup, "sunday_half", False): soft.append("½ 일요일")
+    if getattr(setup, "chop_half", False): soft.append("½ 출렁임")
+    if getattr(setup, "funding_half", False): soft.append("½ 펀딩 쏠림")
+    if sizing.get("capped"): soft.append("💧 유동성 상한")
+    kwc_ = getattr(setup, "kelly_w", 1.0) or 1.0
+    if kwc_ != 1.0: soft.append(f"⚖️ 켈리 ×{kwc_:g}")
+    flags = ("".join(f'<span class="fl crit">{e(x)}</span>' for x in crit)
+             + "".join(f'<span class="fl">{e(x)}</span>' for x in soft))
+    fam_short = FAMILY_TAG.get(fam_, fam_) if fam_ else sub
+    sig_ = ""
+    try:
+        sig_ = (pd.Timestamp(setup.signal_ts) + pd.Timedelta(TIMEFRAME) + pd.Timedelta(hours=9)).strftime("%m-%d %H시 마감")
+    except Exception:
+        pass
+    more = (f'<details class="more"><summary>ⓘ 주문 순서 · 규칙 · 주의 자세히</summary>'
+            f'{order_steps_html(setup, sizing, lev)}'
+            f'<div class="sub">{e(sub)} · {e(stats)} · 현재가 {fmt_price(setup.current_price * mm_)} · 손익비 {setup.rr_ratio:.2f}</div>'
+            f'<div class="tags2">{tags}</div>'
+            f'<div class="plan">🧭 청산: {e(exit_plan_text(setup))}' + "".join(f"<br>📅 {e(x)}" for x in exec_rules(setup)) + "</div>"
+            f'<div class="foot">{foot}</div>{warn}</details>')
     return (f'<div class="cc {side}">'
-            f'<div class="cc-head"><span class="pill {side}">{side.upper()} {e(side_kr)}</span>'
-            f'<span class="sym">{e(setup.symbol)}</span>{tags}</div>'
-            f'<div class="status">{s_icon} {e(s_label)}</div>{perp_note}'
-            f'<div class="sub">{e(sub)} · {e(stats)}</div>'
-            f'{grid}'
-            f'<div class="foot">{foot}</div>{plan}{warn}</div>')
+            f'<div class="cc-head"><span class="pill {side}">{e(side_kr)}</span>'
+            f'<span class="sym">{e(perp_name(setup) if mm_ > 1 else setup.symbol.split("/")[0])}</span>'
+            f'<span class="famt">{e(fam_short)}</span></div>'
+            f'<div class="status">{s_icon} {e(s_label)}{(" · " + e(sig_)) if sig_ else ""}</div>'
+            f'{ladder_html(setup, sizing, compact=True)}{tp_line}{size_line}'
+            f'<div class="flags">{flags}</div>{more}</div>')
 
 
 BIG_FLOW = {"uptrend": "상승 쪽", "downtrend": "하락 쪽", "sideways": "중립"}

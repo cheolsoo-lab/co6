@@ -64,7 +64,7 @@ def kst(ts) -> str:
     return (pd.Timestamp(ts) + pd.Timedelta(hours=9)).strftime("%H:%M")
 
 
-APP_VERSION = "2026-11-26 v35.2"    # 엔진(crypto_market_regime.APP_VERSION)과 항상 같은 값으로 올릴 것
+APP_VERSION = "2026-11-27 v35.3"    # 엔진(crypto_market_regime.APP_VERSION)과 항상 같은 값으로 올릴 것
 st.title("▲")
 _engine_ver = getattr(cmr, "APP_VERSION", None)
 st.caption(f"Bitget 선물용 · 스윙 신호 · 참고용(자동 주문 아님) · 버전 {APP_VERSION}")
@@ -1098,6 +1098,44 @@ def render_longterm_section(setups, watch) -> None:
             f"{cmr.LT_JUDGE_WIN}달 이상이면 '쓸만한 후보'. 적용 여부는 그때 따로 결정해요.")
 
 
+def render_held(key: str) -> None:
+    """v35.3 📌 보유 포지션 관리표(수동 거래용). 추천대로 들어갔다면 지금 걸어 둘 주문과 할 일."""
+    with store["lock"]:
+        try:
+            store["track_refresh"] = cmr.refresh_tracks()
+        except Exception as _e:
+            print(f"[warn] 추적 갱신 실패: {_e}")
+    held = [t for t in cmr.load_tracks() if t["status"] == "보유"]
+    if not held:
+        return
+    st.markdown(f"#### 📌 보유 포지션 관리 ({len(held)}건)")
+    df_all, need = L.held_table(sorted(held, key=lambda x: str(x.get("signal_ts", ""))),
+                                risk_cfg.account_balance, risk_cfg.risk_per_trade_pct)
+    df = df_all[[c for c in df_all.columns if not c.startswith("_")]]
+    def _sty(row):
+        i = row.name
+        return ["background-color: rgba(250,204,21,.28); font-weight:700" if (c == "👉 지금 할 일" and need[i]) else "" for c in row.index]
+    def _pl(v):
+        return "color:#16a34a;font-weight:700" if isinstance(v, str) and v.startswith("+") else ("color:#dc2626;font-weight:700" if isinstance(v, str) and v.startswith("-") and v != "-" else "")
+    try:
+        sty = df.style.apply(_sty, axis=1).map(_pl, subset=["손익"])
+    except AttributeError:   # 옛 pandas
+        sty = df.style.apply(_sty, axis=1).applymap(_pl, subset=["손익"])
+    view = st.radio("보기", ["📱 카드", "📋 표"], horizontal=True, key=f"held_view_{key}", label_visibility="collapsed")
+    if view.startswith("📱"):
+        st.markdown(L.held_cards_html(df_all, need), unsafe_allow_html=True)
+    else:
+        st.dataframe(sty, hide_index=True, use_container_width=True)
+    chk = max((t.get("checked", "") or "") for t in held)
+    st.caption("🛑 손절 주문 = 지금 거래소에 걸려 있어야 할 손절 가격(괄호는 지금가 대비 거리 · 목표1 전엔 처음 손절, 뒤엔 다음 4시간 추적 손절) · "
+               "➕ 불타기 = 목표1에 처음 수량의 0.5배 역지정가 · 수량은 지금 설정(계좌·위험%) 기준 추정 · 노란색 = 지금 할 일"
+               + (f" · 마지막 계산 {kst(chk)}" if chk else ""))
+    with st.expander("포지션별 자세한 할 일"):
+        st.markdown("".join(L.held_detail_html(t_) for t_ in sorted(held, key=lambda x: str(x.get("signal_ts", "")))),
+                    unsafe_allow_html=True)
+        st.caption("ⓘ " + L.HOLD_EVIDENCE)
+
+
 def render_today() -> None:
     now_kst = pd.Timestamp.now(tz="UTC").tz_localize(None) + pd.Timedelta(hours=9)
     st.markdown(f"### 📅 {now_kst:%m월 %d일} 오늘의 투자")
@@ -1106,6 +1144,10 @@ def render_today() -> None:
                f"🧪 빗각 지지·아래꼬리 연속은 09시 일봉 신호라 그날 21시까지 진입 가능 · "
                f"다음 신호 갱신 {kst(cmr.next_candle_close(res_tf))}")
     live_refresh_if_due()
+    try:
+        render_held("today")          # v35.3: 첫 화면 맨 위에 보유 포지션 관리표
+    except Exception as _e:
+        st.caption(f"📌 보유 포지션 표시 실패: {type(_e).__name__}: {str(_e)[:120]}")
     r = store["result"]
     active_all = [s for s in r["all_setups"] if getattr(s, "health", "") != "paused"]
     with contextlib.redirect_stdout(io.StringIO()):
@@ -1224,16 +1266,10 @@ with store["lock"]:
 _tracks = cmr.load_tracks()
 _held = [t for t in _tracks if t["status"] == "보유"]
 if _held:
-    with st.expander(f"📌 보유 중 포지션 관리 ({len(_held)}건 · 추천대로 들어갔다면)", expanded=True):
-        st.caption("규칙대로 지금 할 일만 보여줘요. 들어가지 않은 추천은 무시하세요. "
-                   + (f"마지막 계산 {kst(max(t.get('checked', '') or t.get('created', '') for t in _held))}" if any(t.get("checked") for t in _held) else ""))
-        _hs = sorted(_held, key=lambda x: str(x.get("signal_ts", "")))
-        st.dataframe(pd.DataFrame([L.held_row(t_) for t_ in _hs]), hide_index=True, use_container_width=True)   # v35.2 한눈에
-        st.caption("지금 손절선 = 지금 걸어 둘 손절 주문 가격(목표1 전엔 처음 손절, 뒤엔 다음 4시간 추적 손절). 자세한 할 일은 아래.")
-        for t_ in _hs:
-            title_, lines_ = L.held_position_card(t_)
-            st.markdown(f"**{title_}**\n" + "\n".join(f"- {x}" for x in lines_))
-        st.caption("ⓘ " + L.HOLD_EVIDENCE)
+    try:
+        render_held("rec")            # v35.3: 수동 거래용 관리표
+    except Exception as _e:
+        st.caption(f"📌 보유 포지션 표시 실패: {type(_e).__name__}: {str(_e)[:120]}")
 if _tracks:
     with st.expander(f"📈 실전 추천 추적 ({len(_tracks)}건)"):
         st.caption("앱이 낸 추천을 '그대로 모두 진입했다면'으로 가정하고, 이후 실제 완성봉으로 체결·손절·익절 결과를 "
@@ -1449,9 +1485,10 @@ with st.expander("📖 용어 / 사용법"):
         "- **⚖️ 유형별 켈리 비중(v35.2)**: 매매법마다 '평균 R ÷ R 흔들림'에 맞춰 위험 비중을 줌 — 돌파 후 되돌림 1.39배 · 박스 돌파 1.05배 · "
         "추세 눌림목 0.93배(고정 ½ 위에 곱함). 비중은 다른 자료(Binance 현물 5년)에서 구해 Bitget에 적용(과적합 방지). 같은 낙폭에서 연수익이 "
         "8칸(두 자료 × 두 사이클 × 전 신호·수동) 모두 높았고 별도 검토자도 같은 결과(Bitget 2024~ +149→+162%). 되돌림의 '실전 30건 전 절반'은 없앰.\n"
-        "- **🪜 추천 카드 가격 사다리(v35.2)**: 목표1(닿으면 본전 이동·불타기 수량)·진입(수량·명목)·손절(손실 금액)을 가격 순서대로, "
-        "진입가 대비 %와 함께. 아래 '주문 순서'에 걸어 둘 주문(손절·트레일링·불타기 역지정가)을 정확한 가격·수량으로. 보유 중 포지션은 표로 "
-        "지금 손절선·목표1·불타기·남은 기간을 한눈에.\n"
+        "- **🪜 간단 추천 카드(v35.3)**: 손절·진입(수량)·목표1을 가격 순서대로(진입가 대비 %·손익 금액), 그 아래 '목표1 닿으면 할 일' 한 줄과 "
+        "명목·레버리지·기한 한 줄, 주의는 짧은 표시(빨강 = 꼭 확인). 주문 순서·규칙·자세한 주의는 'ⓘ 자세히'를 눌러 보기.\n"
+        "- **📌 보유 포지션 관리(v35.3)**: 첫 화면 맨 위와 추천 화면에. 📱 카드/📋 표로 바꿔 보기 — 👉 지금 할 일(노란색 = 할 일 있음), "
+        "🛑 지금 걸어 둘 손절 주문(지금가 대비 거리), 🎯 목표1, ➕ 불타기(가격·수량), 진입→지금, 수량, ⏱ 기한.\n"
         "- **🔄 30일 되돌림 전진 시험(v35.1)**: ETF 이후 '지난 30일과 다음 30일이 반대로 움직이는지'를 2026-11-22부터 매주 코인 10개로 기록해 "
         "2027-06-16 이후 한 번 판정(규칙 고정). 기록·표시만, 매매에 안 씀. 펼침에서 '현황 계산'을 누르면 Bitget 일봉으로 계산.\n"
         "- **BTC 매매 제외 이유**: 지금 3종 매매법을 BTC에도 적용해 5년 시험한 결과 BTC 거래 자체는 플러스(2021~23 +0.09R, 2024~ +0.64R)였지만 "
