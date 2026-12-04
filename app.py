@@ -36,7 +36,7 @@ try:
 except Exception:
     pass
 
-st.set_page_config(page_title="▲", page_icon="▲", layout="centered",
+st.set_page_config(page_title="코인 추천", page_icon="📈", layout="centered",
                    initial_sidebar_state="collapsed")
 st.markdown(f"<style>{L.CSS}</style>", unsafe_allow_html=True)
 
@@ -64,8 +64,8 @@ def kst(ts) -> str:
     return (pd.Timestamp(ts) + pd.Timedelta(hours=9)).strftime("%H:%M")
 
 
-APP_VERSION = "2026-11-27 v35.3"    # 엔진(crypto_market_regime.APP_VERSION)과 항상 같은 값으로 올릴 것
-st.title("▲")
+APP_VERSION = "2026-12-04 v35.4"    # 엔진(crypto_market_regime.APP_VERSION)과 항상 같은 값으로 올릴 것
+st.title("📈 코인 추천")
 _engine_ver = getattr(cmr, "APP_VERSION", None)
 st.caption(f"Bitget 선물용 · 스윙 신호 · 참고용(자동 주문 아님) · 버전 {APP_VERSION}")
 if _engine_ver != APP_VERSION:
@@ -656,32 +656,35 @@ if res_tf == "1h":
 # ---------------------------------------------------------------- 시장 국면
 regime = res["regime"]
 macro_hours = regime.snapshot.get("macro_span_hours", 0.0)
-# v29.9: 메인 카드 = 기간별 거시 방향(검증된 판단과 사실·참고를 나눠서). 예전 카드(색·4시간 추세·도미넌스)는 세부 근거로
-st.markdown(L.direction_html(res.get("direction") or {}, res.get("macro_filter")), unsafe_allow_html=True)
-with st.expander("📊 세부 근거 — BTC 4시간 추세·도미넌스·참여도 (검증 전 참고값)"):
-    st.markdown(L.regime_html(regime, macro_hours, res.get("macro_filter"), compact=True), unsafe_allow_html=True)
-if "btc_d" not in regime.snapshot:
-    st.caption("ⓘ 이번엔 도미넌스 데이터(CoinGecko·CoinPaprika) 응답을 못 받았어요. "
-               "나머지 근거로 정상 판단했고, 다음 갱신 때 다시 시도합니다.")
-_flow_html = L.flow_summary_html(regime)
-if _flow_html:
-    f_ = regime.flow
-    _idx = pd.to_datetime(f_["date"])
-    st.markdown(_flow_html, unsafe_allow_html=True)
-    st.line_chart(pd.DataFrame({"일봉 흐름 점수": f_["score"], "상승 기준 +0.25": 0.25, "하락 기준 −0.25": -0.25},
-                               index=_idx), height=170)
-    with st.expander("📈 BTC·알트 지수 흐름 · 50일선 위 코인 비율"):
-        cols_ = {"BTC": f_["btc"]}
-        if f_.get("alt"):
-            cols_["알트 지수"] = f_["alt"]
-        st.caption("기간 시작일 = 100으로 맞춘 흐름이에요. 알트 지수가 BTC보다 위로 벌어지면 알트 강세, 아래로 벌어지면 BTC 주도예요.")
-        st.line_chart(pd.DataFrame(cols_, index=_idx), height=200)
-        st.caption("50일선 위에 있는 코인 비율(%) — 50% 위면 시장 참여가 넓고, 아래면 좁아요.")
-        st.bar_chart(pd.DataFrame({"50일선 위 코인 %": f_["b50pct"]}, index=_idx), height=150)
-        st.caption("ⓘ 일봉 근거로 날마다 다시 계산한 점수예요(메인 판정 근거의 약 75%). 4시간봉 근거와 도미넌스 기록은 "
-                   "일별로 재현할 수 없어서 빠지므로, 위 시장 카드의 판정과 조금 다를 수 있어요.")
-with st.expander("📊 판단 근거 자세히"):
-    st.markdown(L.regime_detail_html(regime), unsafe_allow_html=True)
+# v35.4: 거시는 한 줄 요약(추천 규칙·흐름·BTC 보유·출렁임·이벤트)만 보이고, 나머지는 '자세히'에 모음
+_ev_top = cmr.active_event()
+st.markdown(L.macro_strip_html(res, regime, cmr.event_text(_ev_top) if _ev_top else ""), unsafe_allow_html=True)
+with st.expander("🧭 거시 자세히 보기"):
+    _t1, _t2, _t3 = st.tabs(["방향·규칙", "흐름 차트", "세부 근거"])
+    with _t1:
+        st.markdown(L.direction_html(res.get("direction") or {}, res.get("macro_filter")), unsafe_allow_html=True)
+    with _t2:
+        _flow_html = L.flow_summary_html(regime)
+        if _flow_html:
+            f_ = regime.flow
+            _idx = pd.to_datetime(f_["date"])
+            st.markdown(_flow_html, unsafe_allow_html=True)
+            st.line_chart(pd.DataFrame({"일봉 흐름 점수": f_["score"], "상승 기준 +0.25": 0.25, "하락 기준 −0.25": -0.25},
+                                       index=_idx), height=170)
+            cols_ = {"BTC": f_["btc"]}
+            if f_.get("alt"):
+                cols_["알트 지수"] = f_["alt"]
+            st.caption("BTC·알트 지수(기간 시작 = 100) — 알트가 위로 벌어지면 알트 강세")
+            st.line_chart(pd.DataFrame(cols_, index=_idx), height=180)
+            st.caption("50일선 위 코인 비율(%) — 50% 위면 참여 넓음")
+            st.bar_chart(pd.DataFrame({"50일선 위 코인 %": f_["b50pct"]}, index=_idx), height=140)
+        else:
+            st.write("흐름 기록을 아직 계산하지 못했어요.")
+    with _t3:
+        st.markdown(L.regime_html(regime, macro_hours, res.get("macro_filter"), compact=True), unsafe_allow_html=True)
+        if "btc_d" not in regime.snapshot:
+            st.caption("ⓘ 이번엔 도미넌스 자료를 못 받아 나머지 근거로 판단했어요.")
+        st.markdown(L.regime_detail_html(regime), unsafe_allow_html=True)
 
 # ---------------------------------------------------------------- 서킷브레이커
 breaker = cmr.circuit_breaker_triggered(risk_cfg)
@@ -762,20 +765,10 @@ def recommendations() -> None:
     elif "현물 목록 부족" in str(_ud.get("순위 기준", "")):
         st.caption("ⓘ 이 서버에선 거래소 현물 목록이 지역 제한으로 비어 있어서 Bitget 선물 거래대금 순위로 코인을 골랐어요. "
                    "분석 차트(Bitget 선물)·매매법·설정은 PC와 같고, 코인 순위만 조금 다를 수 있어요.")
-    mf_ = r.get("macro_filter") or {}
-    if mf_.get("blocked_side"):
-        st.info(f"🧭 거시 필터: 일봉 흐름 점수 {mf_['score']:+.2f} → {mf_['blocked_side']} 신호 제외 중"
-                + (f" (이번 스캔 {mf_['excluded']}개 제외)" if mf_.get("excluded") else ""))
-    ev_ = cmr.active_event()
-    if ev_:
-        st.warning(f"📅 이벤트 위험 시간대: {cmr.event_text(ev_)}. 크게 흔들리는 구간이라 신규 진입 리스크를 절반으로 "
-                   "계산했어요. 시장가 진입은 피하고, 보유 포지션의 손절 주문을 확인하세요.")
-    _ct = cmr.chop_text(r.get("market_chop"))           # v32.6 시장 출렁임 지수
-    if _ct:
-        (st.warning if (r.get("market_chop") or {}).get("on") else st.caption)(_ct)
+    # v35.4: 거시 필터·출렁임·이벤트는 맨 위 한 줄 요약(🧭)에 있으므로 여기서는 반복하지 않음
     _dt = cmr.fomc_drift_text(r.get("event_drift"))
     if _dt:
-        st.info(_dt)
+        st.caption(_dt)
     paused = [s for s in r["all_setups"] if getattr(s, "health", "") == "paused"]
     active_all = [s for s in r["all_setups"] if getattr(s, "health", "") != "paused"]
     with contextlib.redirect_stdout(io.StringIO()):
@@ -834,16 +827,13 @@ def recommendations() -> None:
     skipped_ = r.get("vol_skipped") or []                # v32.9 흔들림 상위 1/3 눌림목 건너뛰기
     if skipped_:
         with st.expander(f"⏭ 건너뛴 눌림목 ({len(skipped_)}) — 흔들림 상위 1/3, 진입 대상 아님"):
-            st.caption("추세 눌림목 신호인데, 신호 봉에서 이 코인의 흔들림(4시간봉 14일 평균 진폭 ÷ 가격)이 스캔한 코인 중 "
-                       "가장 큰 1/3에 들어 건너뛰었어요. 5년 재현에서 6해 모두 나빴고(−0.07R vs 나머지 +0.30R), "
-                       "실전 10-24~11-09에도 8건 −0.40R(나머지 +0.30R)이었어요. 결과는 따로 계속 기록해요(아래 '건너뛴 눌림목 기록').")
+            st.caption("흔들림 상위 1/3 눌림목은 5년 자료에서 −0.07R(나머지 +0.30R) → 건너뜀. 결과는 따로 기록해요.")
             for s in skipped_:
                 st.markdown(L.skip_line(s), unsafe_allow_html=True)
     shadow_ = r.get("shadow_new") or []                  # v33 👻 그림자 기록(스프링 · 20/50 재교차)
     if shadow_:
         with st.expander(f"👻 그림자 기록 신호 ({len(shadow_)}) — 스프링 · 20/50 재교차, 진입 대상 아님"):
-            st.caption("과거 검증에서 플러스였지만 아직 추천 규칙에 넣지 않은 두 매매법이에요. 최근 3일(4시간봉 18개) 안에 나온 신호를 "
-                       "'봉 마감 종가에 들어갔다면'으로 자동 기록해요. 돈은 걸지 마세요 — 실전 결과 확인용이에요(아래 '그림자 기록').")
+            st.caption("추천 규칙에 넣지 않은 매매법의 실전 확인용 기록이에요. 돈은 걸지 마세요.")
             for s in shadow_[:40]:
                 st.markdown(L.shadow_line(s), unsafe_allow_html=True)
     watch = (r.get("filter_stats") or {}).get("watchlist") or []
@@ -1105,31 +1095,54 @@ def render_held(key: str) -> None:
             store["track_refresh"] = cmr.refresh_tracks()
         except Exception as _e:
             print(f"[warn] 추적 갱신 실패: {_e}")
-    held = [t for t in cmr.load_tracks() if t["status"] == "보유"]
-    if not held:
+    rows_ = L.manage_pick(cmr.load_tracks())     # v35.4: 보유·대기 + 최근 36시간 안에 청산·미체결된 것
+    if not rows_:
         return
-    st.markdown(f"#### 📌 보유 포지션 관리 ({len(held)}건)")
-    df_all, need = L.held_table(sorted(held, key=lambda x: str(x.get("signal_ts", ""))),
-                                risk_cfg.account_balance, risk_cfg.risk_per_trade_pct)
+    held = [t for t in rows_ if t["status"] == "보유"]
+    live_ = {}
+    if held:   # v35.4: 실시간 가격으로 손절선·목표1 도달을 바로 알림(1분에 한 번)
+        cache_ = store.get("held_px") or {}
+        if cache_.get("at") is None or (cmr.utc_now() - cache_["at"]).total_seconds() > 60:
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    cache_ = {"at": cmr.utc_now(), "px": cmr._last_prices("bitget", sorted({t["symbol"] for t in held}))}
+                store["held_px"] = cache_
+            except Exception:
+                cache_ = {"at": cmr.utc_now(), "px": {}}
+                store["held_px"] = cache_      # 실패해도 1분 동안은 다시 묻지 않음
+        live_ = cache_.get("px") or {}
+    n_open = sum(t["status"] in ("보유", "대기") for t in rows_)
+    n_closed = len(rows_) - n_open
+    st.markdown(f"#### 📌 포지션 관리 — 보유 {n_open} · 최근 정리 {n_closed}")
+    df_all, need, urg = L.manage_table(sorted(rows_, key=lambda x: str(x.get("signal_ts", ""))),
+                                       risk_cfg.account_balance, risk_cfg.risk_per_trade_pct, live_)
     df = df_all[[c for c in df_all.columns if not c.startswith("_")]]
     def _sty(row):
         i = row.name
-        return ["background-color: rgba(250,204,21,.28); font-weight:700" if (c == "👉 지금 할 일" and need[i]) else "" for c in row.index]
+        bg = ("background-color: rgba(220,38,38,.22); font-weight:700" if urg[i] else
+              "background-color: rgba(250,204,21,.28); font-weight:700" if need[i] else "")
+        dim = "color: rgba(128,128,128,.95)" if bool(df_all["_closed"].iloc[i]) else ""
+        return [bg if c == "👉 할 일" else dim for c in row.index]
     def _pl(v):
         return "color:#16a34a;font-weight:700" if isinstance(v, str) and v.startswith("+") else ("color:#dc2626;font-weight:700" if isinstance(v, str) and v.startswith("-") and v != "-" else "")
     try:
         sty = df.style.apply(_sty, axis=1).map(_pl, subset=["손익"])
     except AttributeError:   # 옛 pandas
         sty = df.style.apply(_sty, axis=1).applymap(_pl, subset=["손익"])
-    view = st.radio("보기", ["📱 카드", "📋 표"], horizontal=True, key=f"held_view_{key}", label_visibility="collapsed")
+    view = st.radio("보기", ["📋 표", "📱 카드", "🔢 엑셀형"], horizontal=True, key=f"held_view_{key}", label_visibility="collapsed")
     if view.startswith("📱"):
-        st.markdown(L.held_cards_html(df_all, need), unsafe_allow_html=True)
-    else:
+        st.markdown(L.manage_cards_html(df_all, need, urg), unsafe_allow_html=True)
+    elif view.startswith("🔢"):     # 정렬·CSV 내려받기가 되는 표
         st.dataframe(sty, hide_index=True, use_container_width=True)
-    chk = max((t.get("checked", "") or "") for t in held)
-    st.caption("🛑 손절 주문 = 지금 거래소에 걸려 있어야 할 손절 가격(괄호는 지금가 대비 거리 · 목표1 전엔 처음 손절, 뒤엔 다음 4시간 추적 손절) · "
-               "➕ 불타기 = 목표1에 처음 수량의 0.5배 역지정가 · 수량은 지금 설정(계좌·위험%) 기준 추정 · 노란색 = 지금 할 일"
-               + (f" · 마지막 계산 {kst(chk)}" if chk else ""))
+    else:
+        st.markdown(L.manage_table_html(df_all, need, urg), unsafe_allow_html=True)
+    chk = max(((t.get("checked", "") or "") for t in held), default="")
+    st.caption("빨강 = 바로 할 일 · 노랑 = 할 일 · 회색 = 최근 정리됨(36시간 표시) · 손절가 = 지금 걸어 둘 손절 주문 · "
+               "불타기 = 목표1에 처음 수량의 0.5배, 그때 전체 손절은 '목표1 − 0.5 ATR'과 본전 중 유리한 쪽 → 이후 같은 추적 손절"
+               + (f" · 실시간 가격 {kst(store['held_px']['at'])}" if live_ and store.get("held_px") else "")
+               + (f" · 기록 계산 {kst(chk)}" if chk else ""))
+    if not held:
+        return
     with st.expander("포지션별 자세한 할 일"):
         st.markdown("".join(L.held_detail_html(t_) for t_ in sorted(held, key=lambda x: str(x.get("signal_ts", "")))),
                     unsafe_allow_html=True)
@@ -1139,10 +1152,8 @@ def render_held(key: str) -> None:
 def render_today() -> None:
     now_kst = pd.Timestamp.now(tz="UTC").tz_localize(None) + pd.Timedelta(hours=9)
     st.markdown(f"### 📅 {now_kst:%m월 %d일} 오늘의 투자")
-    st.caption(f"⏱ 박스 돌파·돌파 후 되돌림은 봉 마감 직후(01·05·09·13·17·21시) 바로 시장가로 들어갈 때 가장 좋아요 — "
-               f"2시간이 지나면 엣지가 줄고, 4시간이 넘으면 건너뛰세요. 📈 추세 눌림목은 8시간 안이면 늦게 들어가도 괜찮아요 · "
-               f"🧪 빗각 지지·아래꼬리 연속은 09시 일봉 신호라 그날 21시까지 진입 가능 · "
-               f"다음 신호 갱신 {kst(cmr.next_candle_close(res_tf))}")
+    st.caption(f"⏱ 진입 시간: 돌파·되돌림 봉 마감 후 2시간 안(4시간 넘으면 건너뛰기) · 눌림목 8시간 안 · "
+               f"빗각·꼬리 그날 21시까지 · 다음 갱신 {kst(cmr.next_candle_close(res_tf))}")
     live_refresh_if_due()
     try:
         render_held("today")          # v35.3: 첫 화면 맨 위에 보유 포지션 관리표
@@ -1179,9 +1190,6 @@ def render_today() -> None:
                   if port_overlay else
                   f"신호 매매 {100 - port_alloc}% ({bal_sig:,.0f} USDT) · 추세 포트폴리오 {port_alloc}% ({bal_port:,.0f} USDT)")
                  if tsm_on else f"신호 매매 100% ({balance:,.0f} USDT) · 추세 포트폴리오 꺼짐")
-    mf_ = r.get("macro_filter") or {}
-    if mf_.get("blocked_side"):
-        st.caption(f"🧭 거시 필터: 일봉 흐름 {mf_['score']:+.2f} → {mf_['blocked_side']} 신호 제외 중")
     n_maj = sum(1 for s in todo if getattr(s, "group", "") == "메이저")
     st.markdown(f'<div class="allot">📋 <b>오늘 할 일</b>: 신규 진입 {len(todo)}건(메이저 {n_maj} · 일반 알트 {len(todo) - n_maj}) · '
                 f'지정가 대기 {len(waiting)}건 · '
@@ -1195,21 +1203,14 @@ def render_today() -> None:
         st.markdown(phase_html(ph), unsafe_allow_html=True)
     nxt = cmr.next_events(n=3)
     if ev_now:
-        st.warning(f"📅 이벤트 위험 시간대: {cmr.event_text(ev_now)} — 발표 {cmr.EVENT_PRE_H}시간 전부터 {cmr.EVENT_POST_H}시간 "
-                   "후까지는 크게 흔들려요. 신규 진입 리스크 절반·시장가 진입 자제·손절 주문 확인.")
-    _ct = cmr.chop_text(r.get("market_chop"))           # v32.6 시장 출렁임 지수
-    if _ct:
-        (st.warning if (r.get("market_chop") or {}).get("on") else st.caption)(_ct)
+        st.warning(f"📅 {cmr.event_text(ev_now)} — 신규 진입 위험 ½ · 시장가 자제 · 손절 주문 확인")
     _dt = cmr.fomc_drift_text(r.get("event_drift"))
     if _dt:
-        st.info(_dt)
+        st.caption(_dt)
     if nxt:
-        st.caption("📅 다가오는 경제 일정: " + " · ".join(cmr.event_text(x) for x in nxt))
+        st.caption("📅 다가오는 일정: " + " · ".join(cmr.event_text(x) for x in nxt))
     if lev > 3:
-        st.warning(f"전체 노출이 계좌의 {lev:.1f}배예요. 알트코인은 같이 움직여서 한꺼번에 손실이 날 수 있으니, "
-                   "신규 진입 수를 줄이거나 포트폴리오 배분을 낮추세요.")
-    st.caption("ⓘ 이미 보유 중인 신호 매매 포지션은 프로그램이 모르는 부분이라 노출 계산에 들어가지 않아요. "
-               "설정의 '지금 보유 중인 포지션 수'로 리스크 한도에만 반영돼요.")
+        st.warning(f"전체 노출이 계좌의 {lev:.1f}배예요 — 신규 진입 수를 줄이세요(알트는 같이 움직임).")
     st.markdown("#### ① 오늘 진입할 신호")
     if ready and slots > 0:
         st.caption(f"우선순위 순 · 리스크 한도 안에서 새로 잡을 수 있는 포지션 {slots}개")
@@ -1264,7 +1265,7 @@ with store["lock"]:
     except Exception as _e:
         print(f"[warn] 추적 갱신 실패: {_e}")
 _tracks = cmr.load_tracks()
-_held = [t for t in _tracks if t["status"] == "보유"]
+_held = L.manage_pick(_tracks)        # v35.4: 보유 + 최근 36시간 안에 정리된 것도
 if _held:
     try:
         render_held("rec")            # v35.3: 수동 거래용 관리표

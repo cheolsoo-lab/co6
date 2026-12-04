@@ -119,6 +119,19 @@ details.more{margin-top:6px;font-size:.8rem}details.more summary{cursor:pointer;
 .hact.need{background:rgba(250,204,21,.30)}
 .hg{display:grid;grid-template-columns:1fr 1fr;gap:5px 10px}.hg .k{display:block;font-size:.7rem;opacity:.7}
 .hg .v{font-size:.85rem;font-weight:700}.hg .v.sl{color:#dc2626}.hg .v.tp{color:#16a34a}
+.hc.closed{border-left-color:#9ca3af;background:rgba(128,128,128,.06)}
+.hact.urg{background:rgba(220,38,38,.20)}
+.mstrip{border-radius:12px;padding:9px 12px;margin:4px 0 8px;background:rgba(128,128,128,.08)}
+.mstrip .mt{font-size:1.02rem;font-weight:800}
+.mstrip .mc{display:inline-block;font-size:.78rem;padding:2px 8px;margin:5px 5px 0 0;border-radius:999px;background:rgba(128,128,128,.14)}
+.mstrip .mc.w{background:rgba(245,158,11,.22);font-weight:700}
+.mtw{overflow-x:auto}.mtab{width:100%;border-collapse:collapse;font-size:.76rem;line-height:1.3}
+.mtab th{text-align:left;font-weight:700;opacity:.75;padding:4px 4px;border-bottom:2px solid rgba(128,128,128,.3);white-space:nowrap}
+.mtab td{padding:5px 4px;border-bottom:1px solid rgba(128,128,128,.18);vertical-align:top}
+.mtab td.a{font-weight:700;border-radius:6px}.mtab td.a.need{background:rgba(250,204,21,.30)}.mtab td.a.urg{background:rgba(220,38,38,.22)}
+.mtab tr.closed td{color:rgba(120,120,120,1)}.mtab tr.closed td.a{color:inherit}
+.mtab .pos{color:#16a34a;font-weight:800}.mtab .neg{color:#dc2626;font-weight:800}.mtab .sl{color:#dc2626}.mtab .tp{color:#16a34a}
+.mtab .sub{display:block;font-size:.68rem;opacity:.7;font-weight:500}
 .grid div{background:rgba(128,128,128,.11);border-radius:10px;padding:6px 8px}
 .k{display:block;font-size:.68rem;opacity:.7}
 .v{display:block;font-weight:650;font-size:.9rem;word-break:break-all}
@@ -1093,6 +1106,275 @@ def regime_detail_html(regime) -> str:
         rows.append(row("도미넌스·TOTAL", "비중 10%", f"기록 {span:.0f}시간 — 24시간 이후 반영"))
     rows.append(row("종합 점수", "−1 ~ +1", f"<b>{regime.score:+.2f}</b> (±0.25 넘으면 추세)"))
     return f'<div class="tf">{"".join(rows)}</div>'
+
+
+# ---------------------------------------------------------------- v35.4 수동 매매 관리표
+CLOSED_SHOW_H = 36     # 청산·미체결 기록을 관리표에 남겨 두는 시간(사용자 요청: 최소 하루 → 하루 반)
+
+
+def _naive(x) -> Optional[pd.Timestamp]:
+    try:
+        ts = pd.Timestamp(x)
+    except Exception:
+        return None
+    if ts is pd.NaT:
+        return None
+    return ts.tz_convert(None) if ts.tzinfo is not None else ts
+
+
+def _qfmt(q: Optional[float]) -> str:
+    if q is None or q != q:
+        return "-"
+    return f"{q:,.0f}" if q >= 100 else (f"{q:,.2f}" if q >= 1 else f"{q:.4f}")
+
+
+def track_exit_price(t: dict) -> Optional[float]:
+    """청산 가격(현물 단위) — 비용 빼기 전 R(gross_R)로 되계산: 진입가 + 방향 × gross_R × 처음 손절폭."""
+    try:
+        e, sl, g = float(t["entry"]), float(t["sl"]), float(t["gross_R"])
+        return e + (1 if t.get("direction") == "long" else -1) * g * abs(e - sl)
+    except Exception:
+        return None
+
+
+def track_closed_at(t: dict) -> Optional[pd.Timestamp]:
+    """청산이 확정된 시각(UTC): 종료 = 청산 봉 마감, 미체결 = 판정 시각."""
+    if t.get("status") == "종료" and t.get("exit_ts"):
+        ts = _naive(t["exit_ts"])
+        return None if ts is None else ts + pd.Timedelta(hours=4)
+    if t.get("status") == "미체결" and t.get("checked"):
+        return _naive(t["checked"])
+    return None
+
+
+def manage_pick(tracks: list, hours: float = CLOSED_SHOW_H) -> list:
+    """관리표에 올릴 기록: 보유·지정가 대기 + 최근 hours시간 안에 청산·미체결된 것."""
+    now = pd.Timestamp.now(tz="UTC").tz_localize(None)
+    out = []
+    for t in tracks:
+        s = t.get("status")
+        if s in ("보유", "대기"):
+            out.append(t)
+        elif s in ("종료", "미체결"):
+            ca = track_closed_at(t)
+            if ca is not None and now - ca <= pd.Timedelta(hours=hours):
+                out.append(t)
+    return out
+
+
+def manage_table(tracks: list, balance: float, risk_pct: float, live: Optional[Dict] = None):
+    """v35.4 보유 포지션 관리표(수동 매매용). 반환 (DataFrame, need, urgent).
+    - 보유: 지금 걸어 둘 손절가·목표1·불타기(도달하면 진입 + 손절가)·기한. live = {심볼: 실시간 가격(현물 단위)}면
+      손절선·목표1을 넘었는지 실시간으로 알려줌(기록 자체는 4시간봉 마감 때 확정).
+    - 청산·미체결: CLOSED_SHOW_H시간 동안 남겨 '무엇을 정리할지' 보여줌.
+    가격은 선물 표기(1000PEPE 등 ×배수), 수량은 지금 설정(계좌·위험%) 기준 추정."""
+    live = live or {}
+    rows, need, urg = [], [], []
+    for t in tracks:
+        m = float(t.get("mult") or 1)
+        p = lambda x: fmt_price(None if x is None else float(x) * m)
+        long_ = t.get("direction") == "long"; sg = 1 if long_ else -1
+        base = t["symbol"].split("/")[0]
+        coin = base if m == 1 else f"{int(m)}{base}"
+        try:
+            rk = abs(float(t.get("entry")) - float(t.get("sl")))
+        except Exception:
+            rk = 0.0
+        q = (balance * risk_pct / 100 * float(t.get("risk_mult") or 1.0) / rk / m) if rk > 0 and balance else None
+        qh = None if q is None else q * PYRAMID_SIZE
+        row = {"코인": f"{coin} {'롱' if long_ else '숏'}", "수량": _qfmt(q), "_long": long_, "_rn": None, "_closed": False}
+        s = t.get("status")
+        if s in ("종료", "미체결"):
+            ca = track_closed_at(t)
+            ck = (ca + pd.Timedelta(hours=9)).strftime("%m-%d %H시") if ca is not None else "-"
+            row["_ck"] = ca.timestamp() if ca is not None else 0.0
+            R = None; why = t.get("reason", ""); ex = "-"; u = False
+            if s == "미체결":
+                act, lng = "❌ 미체결 → 주문 취소", "❌ 미체결 → 걸어 둔 지정가 주문 취소"
+            else:
+                R = float(t.get("R") or 0.0); ex = p(track_exit_price(t))
+                fr_ = t.get("frac")
+                if (fr_ is None or float(fr_) > 0) and why not in ("손절", "체결봉 손절"):
+                    ex = "평균 " + ex      # 예전 규칙(목표1 일부 익절) 기록은 두 번 나눠 나간 평균 가격
+                if why in ("손절", "체결봉 손절"):
+                    act, lng = "🛑 손절 → 주문 정리", f"🛑 손절됨({ex}) → 남은 주문(불타기 역지정가 등) 취소"
+                elif why == "추적손절":
+                    act, lng = (("✅ 익절 → 주문 정리", f"✅ 추적 익절({ex}) → 남은 주문 취소") if R > 0
+                                else ("🛑 추적 손절 → 주문 정리", f"🛑 추적 손절({ex}) → 남은 주문 취소"))
+                elif why == "기간만료":
+                    act, lng, u = "⏰ 기한 → 시장가 정리", "⏰ 보유 기한 끝 → 아직 들고 있으면 지금 시장가로 정리", True
+                elif why == "목표1":
+                    act, lng = "✅ 익절 → 주문 정리", f"✅ 목표1 익절({ex}) → 남은 주문 취소"
+                else:
+                    act, lng = "종료 → 주문 정리", f"종료({why}) → 남은 주문 취소"
+                if t.get("pyr_hit"):
+                    act += "(불타기분 포함)"; lng += " · 불타기분도 함께"
+            row.update({"👉 할 일": act, "_act": lng, "손익": "-" if R is None else f"{R:+.2f}R", "진입가": p(t.get("entry")),
+                        "🛑 손절가": f"청산 {ex}", "🎯 목표1": "✅ 도달" if t.get("pyr_hit") else "-",
+                        "➕ 불타기": "함께 정리" if t.get("pyr_hit") else "-", "⏱ 기한·청산": f"청산 {ck}",
+                        "_rn": R, "_closed": True})
+            rows.append(row); need.append(True); urg.append(u)
+            continue
+        if s == "대기":
+            row.update({"👉 할 일": "⏳ 지정가 대기", "_act": f"⏳ 지정가 {p(t.get('entry'))} 대기 · 체결되면 손절 {p(t.get('sl'))}", "손익": "-",
+                        "진입가": p(t.get("entry")), "🛑 손절가": p(t.get("sl")), "🎯 목표1": p(t.get("tp1")),
+                        "➕ 불타기": "-", "⏱ 기한·청산": "-"})
+            rows.append(row); need.append(False); urg.append(False)
+            continue
+        lv = t.get("live") or {}
+        if not lv:
+            row.update({"👉 할 일": "계산 전", "_act": "계산 전 — 잠시 뒤 확인", "손익": "-", "진입가": p(t.get("entry")), "🛑 손절가": p(t.get("sl")),
+                        "🎯 목표1": p(t.get("tp1")), "➕ 불타기": "-", "⏱ 기한·청산": "-"})
+            rows.append(row); need.append(False); urg.append(False)
+            continue
+        ent, last_c = float(lv["entry"]), float(lv["last_close"])
+        px = live.get(t["symbol"])
+        now_p = float(px) if px else last_c
+        stage = int(lv.get("stage", 0))
+        risk = float(lv.get("risk") or abs(ent - float(lv["sl"])))
+        rn = sg * (now_p - ent) / risk if risk else None
+        tp1 = float(lv["tp1"]) if lv.get("tp1") is not None else None
+        no_tp = tp1 is not None and tp1 <= 0
+        stop_now = float(lv["sl"] if stage == 0 else (lv.get("stop_now") or lv["sl"]))
+        stop_next = float(lv["sl"] if stage == 0 else (lv.get("stop_next") or stop_now))
+        tr_, at_ = float(lv.get("trail") or 0.5), float(lv.get("atr") or 0.0)
+        add_stop = None   # 목표1 도달 때 손절(엔진 _live_state와 같음): 롱 max(진입가, 목표1 − 추적×ATR) · 숏 min(…)
+        if tp1 is not None and not no_tp:
+            add_stop = max(ent, tp1 - tr_ * at_) if long_ else min(ent, tp1 + tr_ * at_)
+        pyr = lv.get("pyramid") or {}
+        left = max(0, int(lv.get("hmax", 0)) - int(lv.get("held", 0)))
+        try:
+            end_kst = pd.Timestamp(lv["last_ts"]) + pd.Timedelta(hours=4 * (left + 1) + 9)
+        except Exception:
+            end_kst = pd.Timestamp.now(tz="UTC").tz_localize(None) + pd.Timedelta(hours=9 + 4 * left)
+        hit_stop = bool(px) and (now_p - stop_now) * sg <= 0
+        hit_tp = bool(px) and stage == 0 and not no_tp and tp1 is not None and (now_p - tp1) * sg >= 0
+        qs = _qfmt(qh)
+        u = False
+        if hit_stop:
+            act, lng, u = "🛑 손절선 넘음", f"🛑 손절선 {p(stop_now)} 넘음(실시간) → 거래소 손절 체결 확인", True
+        elif left <= 1:
+            act, lng, u = "⏰ 이번 봉 정리", "⏰ 이번 봉 마감에 시장가 정리(보유 기한)", True
+        elif hit_tp:
+            act, lng = "🔔 불타기 진입", f"🔔 목표1 도달 → 불타기 {qs}개 진입 · 전체 손절 {p(add_stop)}로 옮기기"
+        elif pyr.get("now"):
+            act, lng = "➕ 불타기 진입", f"➕ 목표1 방금 도달 → 불타기 {qs}개 진입 · 전체 손절 {p(stop_next)}"
+        elif stage >= 1 and abs(stop_next - stop_now) > 1e-12 * max(1.0, abs(stop_now)):
+            act, lng = "🛑 손절 옮기기", f"🛑 손절 {p(stop_now)} → {p(stop_next)}로 옮기기"
+        elif left <= 6:
+            act, lng = "⏰ 기한 임박", f"⏰ 기한 임박 — {end_kst:%m-%d %H}시에 정리"
+        elif tp1 and not no_tp and stage == 0 and abs(tp1 - now_p) / now_p < 0.01:
+            act, lng = "🎯 목표1 임박", f"🎯 목표1 임박 — 불타기 역지정가 {qs}개 확인"
+        else:
+            act, lng = "그대로", "그대로 — 손절 주문만 유지"
+        if no_tp:
+            tp_s, py_s = "도달 불가", "-"
+        elif stage > 0:
+            fk = ""
+            if pyr.get("first_ts"):
+                fk = " " + (pd.Timestamp(pyr["first_ts"]) + pd.Timedelta(hours=4 + 9)).strftime("%m-%d %H시")
+            tp_s = "✅ 도달" + fk
+            py_s = (f"🔔 지금 +{qs}개 → 손절 {p(stop_next)}" if pyr.get("now")
+                    else "도달함(놓쳤으면 건너뛰기)")
+        else:
+            tp_s = f"{p(tp1)} ({(tp1 - now_p) / now_p * 100:+.1f}%)"
+            py_s = (f"🔔 지금 +{qs}개 → 손절 {p(add_stop)}" if hit_tp else f"목표1에 +{qs}개 → 손절 {p(add_stop)}")
+        row.update({"👉 할 일": act, "_act": lng,
+                    "손익": (f"{rn:+.2f}R ({sg * (now_p - ent) / ent * 100:+.1f}%)" if rn is not None else "-"),
+                    "진입가": p(ent),
+                    "🛑 손절가": p(stop_next) + (" 추적" if stage >= 1 else "") + f" ({(stop_next - now_p) / now_p * 100:+.1f}%)",
+                    "🎯 목표1": tp_s, "➕ 불타기": py_s,
+                    "⏱ 기한·청산": f"{end_kst:%m-%d %H}시", "_left": f"{left * 4 / 24:.1f}일 남음", "_rn": rn})
+        rows.append(row); need.append(act != "그대로"); urg.append(u)
+    rank = [0 if urg[i] else (1 if rows[i].get("_closed") else (2 if need[i] else 3)) for i in range(len(rows))]
+    order = sorted(range(len(rows)), key=lambda i: (rank[i], -rows[i].get("_ck", 0.0), i))   # 청산은 최근 것 먼저
+    cols = ["👉 할 일", "코인", "손익", "진입가", "🛑 손절가", "🎯 목표1", "➕ 불타기", "수량", "⏱ 기한·청산",
+            "_long", "_rn", "_closed", "_act", "_left"]
+    df = pd.DataFrame([rows[i] for i in order]).reindex(columns=cols)
+    return df, [need[i] for i in order], [urg[i] for i in order]
+
+
+def manage_table_html(df: "pd.DataFrame", need: list, urgent: list) -> str:
+    """v35.4 PC용 관리표(HTML): 칸 안에서 줄바꿈해 가로 스크롤 없이 한눈에. 괄호 안 거리(%)는 작은 글씨 둘째 줄."""
+    import re as _re
+    e = html.escape
+    cols = ["👉 할 일", "코인", "손익", "진입가", "🛑 손절가", "🎯 목표1", "➕ 불타기", "수량", "⏱ 기한·청산"]
+    def two(v):   # '9.3855 (+8.2%)' → 값 + 작은 둘째 줄
+        v = "" if v is None or (isinstance(v, float) and v != v) else str(v)
+        m_ = _re.match(r"^(.*?) \(([^()]*)\)$", v)
+        return f"{e(m_.group(1))}<span class='sub'>{e(m_.group(2))}</span>" if m_ else e(v)
+    head = "".join(f"<th>{e(c)}</th>" for c in cols)
+    body = []
+    for i, r in df.reset_index(drop=True).iterrows():
+        rn = r.get("_rn"); ok = rn is not None and rn == rn
+        pl = "pos" if (ok and rn > 0) else ("neg" if (ok and rn < 0) else "")
+        a_cls = "urg" if urgent[i] else ("need" if need[i] else "")
+        tds = [f"<td class='a {a_cls}'>{e(str(r['👉 할 일']))}</td>", f"<td><b>{e(str(r['코인']))}</b></td>",
+               f"<td class='{pl}'>{two(r.get('손익'))}</td>", f"<td>{e(str(r.get('진입가', '-')))}</td>",
+               f"<td class='sl'>{two(r.get('🛑 손절가'))}</td>", f"<td class='tp'>{two(r.get('🎯 목표1'))}</td>",
+               f"<td>{e(str(r.get('➕ 불타기', '-')))}</td>", f"<td>{e(str(r.get('수량', '-')))}</td>",
+               f"<td>{e(str(r.get('⏱ 기한·청산', '-')))}" + (f"<span class='sub'>{e(r['_left'])}</span>" if isinstance(r.get('_left'), str) else "") + "</td>"]
+        body.append(f"<tr class='{'closed' if r.get('_closed') else ''}'>{''.join(tds)}</tr>")
+    return f"<div class='mtw'><table class='mtab'><thead><tr>{head}</tr></thead><tbody>{''.join(body)}</tbody></table></div>"
+
+
+def manage_cards_html(df: "pd.DataFrame", need: list, urgent: list) -> str:
+    """v35.4 휴대폰 카드: 할 일 → 진입가·손절가 · 목표1·불타기 · 수량·기한."""
+    e = html.escape; out = []
+    for i, r in df.reset_index(drop=True).iterrows():
+        side = "long" if r.get("_long") else "short"
+        closed = bool(r.get("_closed"))
+        rn = r.get("_rn"); ok = rn is not None and rn == rn
+        pl = "pos" if (ok and rn > 0) else ("neg" if (ok and rn < 0) else "")
+        cell = lambda k, v, c="": f'<div><span class="k">{e(k)}</span><span class="v {c}">{e(str(v))}</span></div>'
+        cls = "urg" if urgent[i] else ("need" if need[i] else "")
+        act = r.get("_act") if isinstance(r.get("_act"), str) else r["👉 할 일"]
+        left = r.get("_left") if isinstance(r.get("_left"), str) else ""
+        items = [("진입가", r.get("진입가", "-"), ""), ("🛑 손절가", r.get("🛑 손절가", "-"), "sl"),
+                 ("🎯 목표1", r.get("🎯 목표1", "-"), "tp"), ("➕ 불타기", r.get("➕ 불타기", "-"), ""),
+                 ("수량(설정 기준)", r.get("수량", "-"), ""), ("⏱ 기한·청산", f'{r.get("⏱ 기한·청산", "-")}' + (f" ({left})" if left else ""), "")]
+        grid = "".join(cell(k, v, c) for k, v, c in items if not (closed and str(v) in ("-", "nan")))
+        out.append(f'<div class="hc {side}{" closed" if closed else ""}"><div class="hc-h"><b>{e(str(r["코인"]))}</b>'
+                   f'<span class="hpl {pl}">{e(str(r.get("손익", "")))}</span></div>'
+                   f'<div class="hact {cls}">👉 {e(str(act))}</div><div class="hg">{grid}</div></div>')
+    return "".join(out)
+
+
+def macro_strip_html(res: dict, regime=None, event_txt: str = "") -> str:
+    """v35.4 거시 한눈에: 추천 규칙(롱/숏 막힘) · 일봉 흐름 · BTC 보유 판단 · 출렁임 ½ · 이벤트."""
+    e = html.escape
+    mf = res.get("macro_filter") or {}
+    sc = mf.get("score")
+    bs = mf.get("blocked_side")
+    if sc is None:
+        rule, col = "롱·숏 모두 추천 (흐름 점수 계산 전)", "#6b7280"
+    elif bs == "롱":
+        rule, col = "숏만 추천 · 롱 막힘", "#dc2626"
+    elif bs == "숏":
+        rule, col = "롱만 추천 · 숏 막힘", "#16a34a"
+    elif abs(sc) >= 0.25:
+        rule, col = "롱·숏 모두 추천 (거시 필터 꺼짐)", "#6b7280"
+    else:
+        rule, col = "롱·숏 모두 추천", "#d97706"
+    chips = []
+    f = getattr(regime, "flow", None) or {}
+    if sc is not None:
+        d7 = f.get("delta7")
+        arrow = "" if d7 is None else (" ▲" if d7 > 0.1 else (" ▼" if d7 < -0.1 else ""))
+        chips.append(("", f"일봉 흐름 {sc:+.2f}{arrow}"))
+    hd = (res.get("direction") or {}).get("hold") or {}
+    if hd:
+        from crypto_market_regime import BTC_HOLD_MA
+        chips.append(("", f"BTC 보유 ✅ ({BTC_HOLD_MA}일선 위 {hd['gap']:+.0%})" if hd.get("above")
+                      else f"BTC 현금 대기 ({BTC_HOLD_MA}일선 {hd['ma']:,.0f} · {hd['gap']:+.0%})"))
+    ch = res.get("market_chop") or {}
+    if ch.get("on"):
+        chips.append(("w", "출렁임 큼 → 위험 ½"))
+    if event_txt:
+        chips.append(("w", f"📅 {event_txt} → 위험 ½"))
+    chip_html = "".join(f'<span class="mc {c}">{e(x)}</span>' for c, x in chips)
+    return (f'<div class="mstrip" style="border-left:5px solid {col}"><div class="mt" style="color:{col}">🧭 {e(rule)}</div>'
+            f'{chip_html}</div>')
 
 
 # ---------------------------------------------------------------- v29.6 보유 중 포지션 관리
