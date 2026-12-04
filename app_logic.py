@@ -1349,9 +1349,9 @@ def macro_strip_html(res: dict, regime=None, event_txt: str = "") -> str:
     if sc is None:
         rule, col = "롱·숏 모두 추천 (흐름 점수 계산 전)", "#6b7280"
     elif bs == "롱":
-        rule, col = "숏만 추천 · 롱 막힘", "#dc2626"
+        rule, col = "지금은 숏만 추천 · 롱 쉬는 중", "#dc2626"
     elif bs == "숏":
-        rule, col = "롱만 추천 · 숏 막힘", "#16a34a"
+        rule, col = "지금은 롱만 추천 · 숏 쉬는 중", "#16a34a"
     elif abs(sc) >= 0.25:
         rule, col = "롱·숏 모두 추천 (거시 필터 꺼짐)", "#6b7280"
     else:
@@ -1362,6 +1362,10 @@ def macro_strip_html(res: dict, regime=None, event_txt: str = "") -> str:
         d7 = f.get("delta7")
         arrow = "" if d7 is None else (" ▲" if d7 > 0.1 else (" ▼" if d7 < -0.1 else ""))
         chips.append(("", f"일봉 흐름 {sc:+.2f}{arrow}"))
+        if bs == "롱":
+            chips.append(("", "롱 다시 추천: 흐름 −0.25 위로 오면"))
+        elif bs == "숏":
+            chips.append(("", "숏 다시 추천: 흐름 +0.25 아래로 오면"))
     hd = (res.get("direction") or {}).get("hold") or {}
     if hd:
         from crypto_market_regime import BTC_HOLD_MA
