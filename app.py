@@ -64,7 +64,7 @@ def kst(ts) -> str:
     return (pd.Timestamp(ts) + pd.Timedelta(hours=9)).strftime("%H:%M")
 
 
-APP_VERSION = "2026-12-04 v35.4"    # 엔진(crypto_market_regime.APP_VERSION)과 항상 같은 값으로 올릴 것
+APP_VERSION = "2026-12-04 v35.5"    # 엔진(crypto_market_regime.APP_VERSION)과 항상 같은 값으로 올릴 것
 st.title("▲")
 _engine_ver = getattr(cmr, "APP_VERSION", None)
 st.caption(f"Bitget 선물용 · 스윙 신호 · 참고용(자동 주문 아님) · 버전 {APP_VERSION}")
@@ -830,6 +830,14 @@ def recommendations() -> None:
             st.caption("흔들림 상위 1/3 눌림목은 5년 자료에서 −0.07R(나머지 +0.30R) → 건너뜀. 결과는 따로 기록해요.")
             for s in skipped_:
                 st.markdown(L.skip_line(s), unsafe_allow_html=True)
+    mblk_ = r.get("macro_blocked") or []                 # v35.5 거시 필터로 막힌 신호(진입 대상 아님, 결과만 기록)
+    if mblk_:
+        _b50 = ((r.get("macro_filter") or {}).get("btc50") or {}).get("up")
+        with st.expander(f"🚧 거시 필터로 쉬는 신호 ({len(mblk_)}) — 진입 대상 아님, 결과만 기록"):
+            st.caption("일봉 흐름과 반대 방향이라 이번엔 추천하지 않은 신호예요. '들어갔다면' 결과를 따로 기록해 필터가 맞는지 확인해요."
+                       + (f" 지금 BTC 일봉은 50일선 {'위' if _b50 else '아래'}." if _b50 is not None else ""))
+            for s in mblk_:
+                st.markdown(L.paused_line(s), unsafe_allow_html=True)
     shadow_ = r.get("shadow_new") or []                  # v33 👻 그림자 기록(스프링 · 20/50 재교차)
     if shadow_:
         with st.expander(f"👻 그림자 기록 신호 ({len(shadow_)}) — 스프링 · 20/50 재교차, 진입 대상 아님"):
@@ -1325,6 +1333,36 @@ if _skips:
                    "청산": t.get("reason", "")}
                   for t in sorted(_skips, key=lambda t: str(t["signal_ts"]), reverse=True)[:60]]
         st.dataframe(pd.DataFrame(rows_s), hide_index=True, use_container_width=True)
+
+# v35.5: 🚧 거시 필터로 막힌 신호 기록 — '필터가 없었다면', 진입 대상 아님
+_mbs = cmr.load_tracks(cmr.MACRO_TRACK_FILE)
+_mbsum = cmr.macro_block_summary(_mbs, _tracks) if _mbs else None
+if _mbsum and _mbsum["rows"]:
+    with st.expander(f"🚧 거시 필터로 막힌 신호 기록 ({len(_mbsum['rows'])}건 · 들어갔다면)"):
+        sm_ = _mbsum
+        fmt_ = lambda d: (f"{d['n']}건 · 끝남 {d['closed']}건 합 {d['sumR']:+.2f}R"
+                          + (f" (평균 {d['avgR']:+.2f}R, 손절 {d['stops']}건)" if d["avgR"] is not None else "")
+                          + f" · 보유 {d['open']}건 지금 {d['openR']:+.2f}R")
+        st.markdown(f"- **막힌 신호 전체**: {fmt_(sm_['block'])}\n"
+                    f"  - 롱 {fmt_(sm_['long'])}\n  - 숏 {fmt_(sm_['short'])}\n"
+                    f"- **'BTC 합의 때만 막기'였다면 풀렸을 신호**: {fmt_(sm_['m3'])}\n"
+                    f"- **그래도 막혔을 신호**: {fmt_(sm_['m3_keep'])}\n"
+                    f"- **같은 기간 추천된 신호**: {fmt_(sm_['peer'])}")
+        st.caption("막힌 쪽 평균이 추천된 쪽보다 계속 낮으면 필터가 맞는 거예요. '풀렸을 신호'가 30건 넘게 쌓여 평균이 플러스면 "
+                   "'BTC 합의 때만 막기'를 다시 검토해요(규칙은 사용자 결정으로만 바꿔요). "
+                   "BTC 합의 = 롱을 막을 때 BTC 일봉이 50일선 아래, 숏을 막을 때 위. "
+                   "흔들림 상위 1/3 눌림목과 이미 포지션이 있는 코인은 필터가 없어도 못 들어갔을 신호라 빼요. 자동 방어·승격·코인당 한 포지션 계산에는 섞지 않아요.")
+        bar_m = pd.Timedelta(cmr.TIMEFRAME)
+        rows_m = [{"코인": t["symbol"].split("/")[0], "방향": "롱" if t["direction"] == "long" else "숏", "유형": t.get("family", ""),
+                   "신호 봉 마감(한국)": (pd.Timestamp(t["signal_ts"]) + bar_m + pd.Timedelta(hours=9)).strftime("%m-%d %H:%M"),
+                   "거시 점수": t.get("macro_score"),
+                   "BTC 50일선": {True: "위", False: "아래"}.get(t.get("btc_up50"), "-"),
+                   "BTC 합의면": "풀림" if t.get("m3_release") else ("막힘" if t.get("btc_up50") is not None else "-"),
+                   "상태": t["status"], "R": t.get("R") if t["status"] == "종료" else (
+                       round(t["live"]["R_now"], 2) if t.get("live") and t["live"].get("R_now") is not None else None),
+                   "청산": t.get("reason", "")}
+                  for t in sorted(_mbsum["rows"], key=lambda t: str(t["signal_ts"]), reverse=True)[:60]]
+        st.dataframe(pd.DataFrame(rows_m), hide_index=True, use_container_width=True)
 
 # v33: 👻 그림자 기록 — 스프링(박스 상단 확인) · 20/50 눌림 재교차, 진입 대상 아님
 _shadows = cmr.load_tracks(cmr.SHADOW_TRACK_FILE)

@@ -42,7 +42,7 @@ except ImportError:
 # 0. 설정
 # --------------------------------------------------------------------------
 
-APP_VERSION = "2026-12-04 v35.4"          # 화면·검증 결과에 표시 — 새 파일이 반영됐는지 확인용
+APP_VERSION = "2026-12-04 v35.5"          # 화면·검증 결과에 표시 — 새 파일이 반영됐는지 확인용
 EXCHANGES = ["bitget", "okx", "binance"]          # 앞쪽일수록 우선 사용(Bitget = 실제 거래 거래소). 일부 거래소는 서버 지역에 따라 차단될 수 있음
 QUOTE = "USDT"
 TOP_N_BY_VOLUME = 100                             # 스캔 코인 수 = 합산 거래량 순위 상위 N개 (2년 검증: 1~100위 모든 구간 플러스)
@@ -213,6 +213,11 @@ HOLD_MIN_R = 0.10             # 2차 연구실부터: 확인 구간 평균 +0.1R
 BREAKOUT_ENTRY = "immediate"                      # immediate(봉 마감 직후 시장가, 기본) | retest(리테스트 지정가 대기)
 # 2년·82개 코인 정밀 검증(1시간봉): 봉 마감 직후 시장가 +0.49R → 1시간 뒤 +0.31R → 2시간 +0.22R, 리테스트 지정가는 +0.09R 이하
 MACRO_FILTER = True                               # 거시 흐름과 반대 방향 신호 제외 (검증: 역방향 개발 −0.15R·확인 −0.50R)
+# v35.5: 거시 필터로 막힌 신호의 그림자 기록 — 진입 대상 아님, '필터가 없었다면' 결과만 따로 추적.
+#   함께 남기는 것: 그날 거시 점수, BTC 일봉 종가가 50일선 위인지, 'BTC 합의 때만 막기'(M3)였다면 풀렸을지.
+#   자동 방어·승격·코인당 한 포지션(본 기록) 계산에는 안 섞음. 규칙 변경은 사전 등록 기준 + 사용자 결정으로만.
+MACRO_BLOCK_TRACK = True
+MACRO_TRACK_FILE = "macro_block_tracking.json"
 ELAPSED_WARN_H, ELAPSED_STOP_H = 2, 4             # 신호 봉 마감 후 경과 시간 경고 (시간)
 # 코인 그룹 (2년 검증): BTC는 어떤 차트 규칙도 엣지가 없어 매매 신호에서 제외(거시 지표로만),
 # 메이저는 추세가 잘 이어져 신고점 돌파·일봉 추세 포트폴리오가 통하고, 일반 알트는 박스 돌파가 가장 강함
@@ -3778,7 +3783,7 @@ _FILE_LOCK = threading.RLock()
 
 def cloud_files() -> List[str]:
     return [TRACK_FILE, LAB_REF_FILE, LAB_CONFIG_FILE, MACRO_VAL_FILE, TRADE_LOG_FILE, HISTORY_FILE, PORT_LOG_FILE,
-            LT_LOG_FILE, SKIP_TRACK_FILE, SHADOW_TRACK_FILE, OLD_EXIT_TRACK_FILE]
+            LT_LOG_FILE, SKIP_TRACK_FILE, SHADOW_TRACK_FILE, OLD_EXIT_TRACK_FILE, MACRO_TRACK_FILE]
 
 
 def _check_cloud_config(tok: Optional[str], gid: Optional[str]) -> Optional[str]:
@@ -3869,7 +3874,7 @@ def cloud_restore() -> str:
                 continue
             CLOUD["remote_hashes"][name] = _sha(remote)
             local = open(path, encoding="utf-8").read() if os.path.exists(path) else ""
-            if path in (TRACK_FILE, SKIP_TRACK_FILE, SHADOW_TRACK_FILE, OLD_EXIT_TRACK_FILE) and local.strip():
+            if path in (TRACK_FILE, SKIP_TRACK_FILE, SHADOW_TRACK_FILE, OLD_EXIT_TRACK_FILE, MACRO_TRACK_FILE) and local.strip():
                 text = _merge_tracks(local, remote)
             elif path == PORT_LOG_FILE and local.strip():
                 text = _merge_port_log(local, remote)
@@ -3908,7 +3913,7 @@ def cloud_pull(min_interval: float = 120.0) -> str:
         n = 0
         for path, fn in ((TRACK_FILE, _merge_tracks), (PORT_LOG_FILE, _merge_port_log), (LT_LOG_FILE, _merge_lt_log),
                          (SKIP_TRACK_FILE, _merge_tracks), (SHADOW_TRACK_FILE, _merge_tracks),
-                         (OLD_EXIT_TRACK_FILE, _merge_tracks)):
+                         (OLD_EXIT_TRACK_FILE, _merge_tracks), (MACRO_TRACK_FILE, _merge_tracks)):
             name = os.path.basename(path)
             remote = files.get(name, "")
             if not remote.strip() or CLOUD["remote_hashes"].get(name) == _sha(remote):
@@ -3940,11 +3945,13 @@ def refresh_tracks(min_interval: float = 600.0, force: bool = False) -> str:
     skips = load_tracks(SKIP_TRACK_FILE)                   # v32.9: 건너뛴 눌림목 그림자 기록도 같이 갱신
     shadows = load_tracks(SHADOW_TRACK_FILE)               # v33: 👻 그림자 기록(스프링 · 20/50 재교차)도
     olds = load_tracks(OLD_EXIT_TRACK_FILE)                # v34: 옛 청산 비교 기록도
+    mbs = load_tracks(MACRO_TRACK_FILE)                    # v35.5: 거시 필터로 막힌 신호 기록도
     act_main = any(t["status"] in ACTIVE_TRACK for t in tracks)
     act_skip = any(t["status"] in ACTIVE_TRACK for t in skips)
     act_sh = any(t["status"] in ACTIVE_TRACK for t in shadows)
     act_old = any(t["status"] in ACTIVE_TRACK for t in olds)
-    if not act_main and not act_skip and not act_sh and not act_old:
+    act_mb = any(t["status"] in ACTIVE_TRACK for t in mbs)
+    if not act_main and not act_skip and not act_sh and not act_old and not act_mb:
         return "none"
     if act_main:
         update_tracks(tracks, LAST_LOADED)
@@ -3958,6 +3965,9 @@ def refresh_tracks(min_interval: float = 600.0, force: bool = False) -> str:
     if act_old:
         update_tracks(olds, LAST_LOADED)
         _save_tracks(olds, OLD_EXIT_TRACK_FILE)
+    if act_mb:
+        update_tracks(mbs, LAST_LOADED)
+        _save_tracks(mbs, MACRO_TRACK_FILE)
     cloud_sync(force=True)
     return "updated"
 
@@ -3981,7 +3991,7 @@ def cloud_sync(force: bool = False, min_interval: float = 60.0) -> str:
     try:
         merge_fns = {TRACK_FILE: _merge_tracks, PORT_LOG_FILE: _merge_port_log, LT_LOG_FILE: _merge_lt_log,
                      SKIP_TRACK_FILE: _merge_tracks, SHADOW_TRACK_FILE: _merge_tracks,
-                     OLD_EXIT_TRACK_FILE: _merge_tracks}
+                     OLD_EXIT_TRACK_FILE: _merge_tracks, MACRO_TRACK_FILE: _merge_tracks}
         if any(p in changed for p in merge_fns):
             gfiles = _gist_files()
             for path, fn in merge_fns.items():
@@ -4346,14 +4356,45 @@ def _family_ref(ref: Optional[Dict], fam: str):
     return (v["mu"], v["sd"]) if v else None
 
 
+def _track_part(v: List[Dict]) -> Dict:
+    """그림자 기록 묶음 요약: 끝난 건수·R 합·평균·손절 수, 보유 건수·지금 R."""
+    c = [t["R"] for t in v if t["status"] == "종료" and t.get("R") is not None]
+    o = [t["live"]["R_now"] for t in v if t["status"] == "보유" and t.get("live") and t["live"].get("R_now") is not None]
+    return {"n": len(v), "closed": len(c), "sumR": float(np.sum(c)) if c else 0.0, "avgR": float(np.mean(c)) if c else None,
+            "stops": sum(1 for t in v if t["status"] == "종료" and "손절" in str(t.get("reason", "")) and "추적" not in str(t.get("reason", ""))),
+            "open": len(o), "openR": float(np.sum(o)) if o else 0.0}
+
+
+def macro_block_summary(blocks: List[Dict], tracks: List[Dict]) -> Dict:
+    """v35.5: 거시 필터로 막힌 신호 기록 vs 같은 기간 실제 추천된 신호.
+    같은 신호가 (점수가 바뀌어) 본 기록에도 들어갔으면 막힌 쪽에서 뺌."""
+    main_keys = {t["key"] for t in tracks}
+    b = [t for t in blocks if t["key"] not in main_keys]
+    t0 = min((str(t.get("created", "")) for t in b), default="")
+    peer = [t for t in tracks if str(t.get("created", "")) >= t0] if t0 else []
+    m3 = [t for t in b if t.get("m3_release")]
+    keep3 = [t for t in b if not t.get("m3_release") and t.get("btc_up50") is not None]   # BTC 상태를 모르는 기록은 두 쪽 모두에서 뺌
+    return {"block": _track_part(b), "m3": _track_part(m3), "m3_keep": _track_part(keep3), "rows": b,
+            "long": _track_part([t for t in b if t["direction"] == "long"]),
+            "short": _track_part([t for t in b if t["direction"] == "short"]),
+            "peer": _track_part(peer), "since": t0}
+
+
+def btc_ma50_state(bd: Optional[pd.DataFrame]) -> Dict:
+    """v35.5: BTC 마감된 일봉 종가가 50일선 위인지 (M3 'BTC 합의 때만 막기' 표시용 — 추천 규칙에는 안 씀)."""
+    try:
+        c = bd["close"].astype(float).reset_index(drop=True)
+        if len(c) < 50:
+            return {"up": None}
+        ma = float(c.iloc[-50:].mean())
+        return {"up": bool(c.iloc[-1] > ma), "close": float(c.iloc[-1]), "ma50": ma, "day": str(bd["ts"].iloc[-1])[:10]}
+    except Exception:
+        return {"up": None}
+
+
 def skip_tracking_summary(skips: List[Dict], tracks: List[Dict]) -> Dict:
     """v32.9: 건너뛴 눌림목 그림자 기록 vs 같은 기간 실제 추천된 눌림목 비교."""
-    def part(v):
-        c = [t["R"] for t in v if t["status"] == "종료" and t.get("R") is not None]
-        o = [t["live"]["R_now"] for t in v if t["status"] == "보유" and t.get("live") and t["live"].get("R_now") is not None]
-        return {"n": len(v), "closed": len(c), "sumR": float(np.sum(c)) if c else 0.0, "avgR": float(np.mean(c)) if c else None,
-                "stops": sum(1 for t in v if t["status"] == "종료" and "손절" in str(t.get("reason", "")) and "추적" not in str(t.get("reason", ""))),
-                "open": len(o), "openR": float(np.sum(o)) if o else 0.0}
+    part = _track_part
     t0 = min((str(t.get("created", "")) for t in skips), default="")
     peer = [t for t in tracks if t.get("family") in VOL_SKIP_FAMILIES and str(t.get("created", "")) >= t0] if t0 else []
     return {"skip": part(skips), "peer": part(peer), "since": t0}
@@ -4433,10 +4474,12 @@ def run_analysis(risk_cfg: Optional[RiskConfig] = None, progress_cb=None) -> Dic
     macro_now = hist_scores[-1] if hist_scores else None
     macro_info = {"score": macro_now, "blocked_side": None, "excluded": 0}
     pre_macro = list(all_setups)
+    macro_blocked: List[CoinSetup] = []
     if MACRO_FILTER and macro_now is not None and abs(macro_now) >= 0.25:
         blocked_long = macro_now <= -0.25
         macro_info["blocked_side"] = "롱" if blocked_long else "숏"
         keep = [x for x in all_setups if (x.bias in LONG_BIASES) != blocked_long]
+        macro_blocked = [x for x in all_setups if (x.bias in LONG_BIASES) == blocked_long]
         macro_info["excluded"] = len(all_setups) - len(keep)
         if macro_info["excluded"]:
             _REJECTS["macro_against"] = _REJECTS.get("macro_against", 0) + macro_info["excluded"]
@@ -4582,9 +4625,41 @@ def run_analysis(risk_cfg: Optional[RiskConfig] = None, progress_cb=None) -> Dic
         _save_tracks(skips, SKIP_TRACK_FILE)
     except Exception as e:
         print(f"[warn] 건너뛴 신호 기록 저장 실패: {e}")
+    bd_ = None
+    try:
+        bd_ = drop_unclosed(fetch_ohlcv("bitget", f"BTC/{QUOTE}", "1d", 300), "1d")
+    except Exception as e:
+        print(f"[warn] BTC 일봉 받기 실패: {e}")
+    btc50 = btc_ma50_state(bd_)
+    macro_info["btc50"] = btc50
+    mb_new: List[CoinSetup] = []
+    if MACRO_BLOCK_TRACK:
+        try:  # v35.5: 거시 필터로 막힌 신호 그림자 기록 — '필터가 없었다면'(진입 대상 아님)
+            # 필터가 없었어도 흔들림 상위 1/3 눌림목은 건너뛰었을 것이라 같은 규칙으로 뺌(연구의 '필터 끔'과 같은 조건)
+            # 코인당 한 포지션: 이미 진행 중인 실전 기록이나 이번 추천이 있는 코인은 필터가 없었어도 못 들어갔으니 뺌
+            busy = {t["symbol"] for t in tracks if t["status"] in ACTIVE_TRACK} | {x.symbol for x in setups + paused}
+            mb_new = [x for x in macro_blocked if not vol_skip_check(x, vol_info)[0] and x.symbol not in busy]
+            meta = {}
+            for x in mb_new:
+                lg = x.bias in LONG_BIASES
+                up = btc50.get("up")
+                meta[f"{x.symbol}|{x.bias}|{x.signal_ts}"] = {
+                    "macro_score": None if macro_now is None else round(float(macro_now), 3), "btc_up50": up,
+                    "m3_release": bool(up is not None and (up if lg else not up))}
+            mbs = load_tracks(MACRO_TRACK_FILE)
+            update_tracks(mbs, LAST_LOADED)
+            have = {t["key"] for t in mbs}
+            track_new_setups(mb_new, mbs)
+            for t in mbs:
+                if t["key"] not in have and t["key"] in meta:
+                    t.update(meta[t["key"]])
+            _save_tracks(mbs, MACRO_TRACK_FILE)
+        except Exception as e:
+            print(f"[warn] 막힌 신호 기록 저장 실패: {e}")
+        stats["fingerprint"]["막힌 신호 기록"] = (f"거시 필터로 막힌 신호(진입 대상 아님) · 이번 {len(mb_new)}"
+                                            + (f" · BTC 50일선 {'위' if btc50['up'] else '아래'}" if btc50.get("up") is not None else ""))
     direction: Dict = {}
     try:  # v29.9 기간별 거시 방향 (표시용 — 추천 규칙에는 안 씀)
-        bd_ = drop_unclosed(fetch_ohlcv("bitget", f"BTC/{QUOTE}", "1d", 300), "1d")
         direction = macro_direction(inputs["btc_df"], bd_, LAST_LOADED, macro_now)
     except Exception as e:
         print(f"[warn] 거시 방향 계산 실패: {e}")
@@ -4594,7 +4669,7 @@ def run_analysis(risk_cfg: Optional[RiskConfig] = None, progress_cb=None) -> Dic
     except Exception as e:
         print(f"[warn] FOMC 참고 계산 실패: {e}")
     return {"regime": regime, "breaker": breaker, "setups": setups, "all_setups": all_setups, "health": health,
-            "vol_skipped": skipped, "shadow_new": shadow_new,
+            "vol_skipped": skipped, "shadow_new": shadow_new, "macro_blocked": mb_new,
             "direction": direction, "event_drift": event_drift, "market_chop": chop_info,
             "trial": {fam: ("승격" if promoted.get(fam) else "시험 운용") for fam in TRIAL_FAMILIES},
             "new_families": {**{fam: ("정상 위험" if promoted.get(fam) else "위험 절반") for fam in NEW_FAMILY_RISK},
