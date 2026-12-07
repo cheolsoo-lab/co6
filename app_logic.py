@@ -1371,6 +1371,7 @@ def macro_strip_html(res: dict, regime=None, event_txt: str = "") -> str:
         from crypto_market_regime import BTC_HOLD_MA
         chips.append(("", f"BTC 보유 ✅ ({BTC_HOLD_MA}일선 위 {hd['gap']:+.0%})" if hd.get("above")
                       else f"BTC 현금 대기 ({BTC_HOLD_MA}일선 {hd['ma']:,.0f} · {hd['gap']:+.0%})"))
+    # v35.7: 온체인 바닥선 칩은 뺌 — 매매 판단을 바꾸지 않는 참고 정보라(강건성 재검토 탈락) '거시 자세히 보기' 탭에만 둠
     ch = res.get("market_chop") or {}
     if ch.get("on"):
         chips.append(("w", "출렁임 큼 → 위험 ½"))
@@ -1379,6 +1380,54 @@ def macro_strip_html(res: dict, regime=None, event_txt: str = "") -> str:
     chip_html = "".join(f'<span class="mc {c}">{e(x)}</span>' for c, x in chips)
     return (f'<div class="mstrip" style="border-left:5px solid {col}"><div class="mt" style="color:{col}">🧭 {e(rule)}</div>'
             f'{chip_html}</div>')
+
+
+# ---------------------------------------------------------------- v35.6 온체인 바닥선(실현가격) — v35.7 참고 정보로 낮춤
+ONCHAIN_VERDICT = ("판정: 수익 개선 확인 안 됨 → 참고 정보. 바닥권 분할매수는 150일선 규칙보다 돈은 조금 더 벌었지만"
+                   "(월별 시작 120개 중 80%, 중앙값 +6%) 최대 낙폭이 −63% vs −45%로 깊어 위험 대비로는 18%만 나았고, "
+                   "4년 한 번에 넣기는 56%·차이 0%, ETH 2017년 시작은 절반으로 졌어요. 선물은 바닥권 거래가 전체의 2~8%뿐이고 "
+                   "효과 방향이 시기마다 뒤집혀(2022년 숏 손실, 2019~20년 롱·숏 큰 이익) 규칙으로 못 써요.")
+ONCHAIN_WHY = ("1~2년 수익은 잘 설명해요(바닥권 날 이후 1년 중앙값 +93%·99% 상승 vs 전체 날 +59%·67%). 다만 독립 사례는 4~5번뿐이고, "
+               "이탈 뒤 보통 15~45% 더 빠지고 몇 달 바닥을 다져서, 150일선 규칙이 늦게 사도 거의 같은 가격에 다시 들어가요. "
+               "며칠 들고 있는 선물 매매에는 시간 범위가 맞지 않아요.")
+
+
+def onchain_html(oc: dict, zone_tracks: Optional[dict] = None) -> str:
+    """v35.6 온체인 바닥선 탭(v35.7 참고 정보): 지금 위치 · 판정 · 단계 가격 · 과거 바닥권 · 선물 참고."""
+    from crypto_market_regime import ONCHAIN_HISTORY
+    e = html.escape
+    if not oc:
+        return '<div class="mstrip">온체인 자료(CoinMetrics)를 이번엔 못 받았어요. 다음 갱신 때 다시 시도해요.</div>'
+    col = "#d97706" if oc.get("zone") else "#6b7280"
+    head = (f"BTC 실현가격 {oc['rp']:,.0f} ({e(oc['rp_day'])}) · 지금 {oc['price']:,.0f} → {oc['mv'] - 1:+.1%} (MVRV {oc['mv']:.2f})")
+    sub = (f"온체인 바닥권 {e(oc['start'])}부터 {oc['days']}일째" if oc.get("zone") else "바닥권 아님 (가격이 실현가격 위)")
+    h = [f'<div class="mstrip" style="border-left:5px solid {col}"><div class="mt" style="color:{col}">⛏ {e(head)}</div>'
+         f'<span class="mc">{e(sub)}</span></div>',
+         '<p style="font-size:0.86rem;color:#6b7280;margin:6px 0">실현가격 = 모든 BTC를 마지막으로 옮겨진 가격으로 매긴 평균 매입 단가(온체인 바닥선). '
+         '유튜브의 CVDD(12-04 기사 50,753)와 지금은 2% 차이라 같은 바닥선으로 봐요 — CVDD는 무료 자료가 없어 실현가격을 써요.</p>']
+    h.append(f'<p style="font-size:0.86rem;margin:6px 0;padding:6px 8px;background:rgba(107,114,128,0.10);border-radius:6px">'
+             f'🧪 {e(ONCHAIN_VERDICT)}</p><p style="font-size:0.84rem;color:#6b7280;margin:4px 0">{e(ONCHAIN_WHY)}</p>')
+    rows = [(f"MVRV {x['lv']:.1f}", f"{x['price']:,.0f}", "닿음(일봉 종가)" if x["hit"] else "아직") for x in oc.get("levels", [])]
+    s150 = oc.get("sma150")
+    if s150:
+        rows.append(("150일선", f"{s150:,.0f}", "위로 마감하면 추세 회복 신호(150일선 규칙)"))
+    tb = "".join(f"<tr><td>{e(a)}</td><td>{e(b)}</td><td>{e(c)}</td></tr>" for a, b, c in rows)
+    h.append('<div style="font-weight:700;margin:10px 0 4px">📏 바닥권 단계 가격 (참고 — 실현가격 × 단계, 매일 조금씩 바뀜)</div>'
+             f'<table class="mtab"><tr><th>단계</th><th>가격</th><th>상태</th></tr>{tb}</table>')
+    hr = "".join(f"<tr><td>{a}</td><td>{n}일</td><td>{p:,.0f}</td><td>{dd:+.0%}</td><td>{bd}일</td><td>{m:.2f}</td><td>{y:+.0%}</td></tr>"
+                 for a, n, p, dd, bd, m, y in ONCHAIN_HISTORY)
+    h.append('<div style="font-weight:700;margin:10px 0 4px">📜 과거 바닥권(가격 &lt; 실현가격)</div>'
+             '<table class="mtab"><tr><th>시작</th><th>아래 일수</th><th>이탈 종가</th><th>이탈 뒤 더 빠짐</th><th>바닥까지</th><th>최저 MVRV</th><th>1년 뒤</th></tr>'
+             f'{hr}</table><p style="font-size:0.82rem;color:#6b7280;margin:4px 0">이탈한 뒤에도 보통 더 빠졌어요(2022년 6월 −15%·5일, 11월 −25%·82일, '
+             '2018년 −34%·26일). 1년 뒤는 9번 중 7번 플러스 — 마이너스 2번은 진짜 바닥 전 2014년 10월의 짧은 이탈이었어요.</p>')
+    zt = ""
+    if zone_tracks:
+        def f_(d):
+            return (f"{d['n']}건 · 끝남 {d['closed']}건" + (f" 평균 {d['avgR']:+.2f}R" if d["avgR"] is not None else "") + f" · 보유 {d['open']}건")
+        zt = f"<br>실전 기록(바닥권에서 나온 추천): 숏 {f_(zone_tracks['short'])} / 롱 {f_(zone_tracks['long'])}"
+    h.append('<p style="font-size:0.84rem;margin:8px 0">📉 선물 추천 규칙은 그대로예요(바닥권 롱 풀기·숏 막기 모두 사전 기준 탈락). '
+             f'새 실전 기록에 그때 MVRV를 남겨 계속 확인해요.{zt}</p>')
+    return "".join(h)
 
 
 # ---------------------------------------------------------------- v29.6 보유 중 포지션 관리

@@ -42,7 +42,7 @@ except ImportError:
 # 0. 설정
 # --------------------------------------------------------------------------
 
-APP_VERSION = "2026-12-04 v35.5"          # 화면·검증 결과에 표시 — 새 파일이 반영됐는지 확인용
+APP_VERSION = "2026-12-07 v35.7"          # 화면·검증 결과에 표시 — 새 파일이 반영됐는지 확인용
 EXCHANGES = ["bitget", "okx", "binance"]          # 앞쪽일수록 우선 사용(Bitget = 실제 거래 거래소). 일부 거래소는 서버 지역에 따라 차단될 수 있음
 QUOTE = "USDT"
 TOP_N_BY_VOLUME = 100                             # 스캔 코인 수 = 합산 거래량 순위 상위 N개 (2년 검증: 1~100위 모든 구간 플러스)
@@ -218,6 +218,20 @@ MACRO_FILTER = True                               # 거시 흐름과 반대 방�
 #   자동 방어·승격·코인당 한 포지션(본 기록) 계산에는 안 섞음. 규칙 변경은 사전 등록 기준 + 사용자 결정으로만.
 MACRO_BLOCK_TRACK = True
 MACRO_TRACK_FILE = "macro_block_tracking.json"
+# v35.6: 온체인 바닥선(실현가격 = 시가총액 ÷ MVRV ÷ 유통량, CoinMetrics 무료 자료) — 유튜브 'CVDD 아래 = 장투 분할매수, 레버리지 위험'
+#   CVDD는 코인 소멸일 자료가 무료로 없어 못 만듦 → 지금 CVDD(50,753, 2026-12-04 기사)와 2% 차이인 실현가격을 씀.
+#   선물 추천 규칙에는 안 씀(바닥권 롱 풀기·숏 막기 둘 다 사전 기준 탈락). 장기 현물 분할매수(B4)는 onc 기준은 통과했지만
+#   v35.7 강건성 재검토(onc2: 위험 대비 18%·4년 일시 56%)에서 탈락 → 탭의 참고 정보로만.
+ONCHAIN_ON = True
+ONCHAIN_URL = "https://community-api.coinmetrics.io/v4/timeseries/asset-metrics"
+ONCHAIN_LEVELS = (1.0, 0.9, 0.8, 0.7)          # MVRV 단계 = 실현가격 × 단계
+ONCHAIN_HISTORY = [  # 연구 onc: MVRV<1 구간 (시작, 아래 일수, 이탈 종가, 이탈 뒤 추가 하락, 바닥까지 일수, 최저 MVRV, 1년 뒤)
+    ("2011-09-09", 114, 5, -0.58, 70, 0.39, 1.21), ("2012-02-14", 38, 4, -0.05, 2, 0.85, 4.50),
+    ("2014-10-04", 4, 329, -0.02, 1, 0.93, -0.27), ("2014-10-29", 6, 334, -0.03, 4, 0.96, -0.06),
+    ("2014-12-17", 294, 320, -0.45, 28, 0.56, 0.42), ("2018-11-19", 134, 4792, -0.34, 26, 0.69, 0.69),
+    ("2020-03-12", 6, 4959, 0.0, 0, 0.88, 10.56), ("2022-06-13", 37, 22316, -0.15, 5, 0.84, 0.16),
+    ("2022-08-19", 142, 20907, -0.25, 82, 0.75, 0.25)]
+_ONCHAIN_CACHE: Dict = {"at": None, "df": None}
 ELAPSED_WARN_H, ELAPSED_STOP_H = 2, 4             # 신호 봉 마감 후 경과 시간 경고 (시간)
 # 코인 그룹 (2년 검증): BTC는 어떤 차트 규칙도 엣지가 없어 매매 신호에서 제외(거시 지표로만),
 # 메이저는 추세가 잘 이어져 신고점 돌파·일봉 추세 포트폴리오가 통하고, 일반 알트는 박스 돌파가 가장 강함
@@ -662,6 +676,16 @@ def fetch_ohlcv(exchange_id: str, symbol: str, timeframe: Optional[str] = None,
                             .sort_values("ts").tail(limit).reset_index(drop=True)
                 except Exception as e:
                     print(f"[warn] {msym} 선물 캔들 보완 실패: {e}")
+        if timeframe == "1d" and len(df) > 10:
+            # v35.6: 일봉을 과거 구간부터 나눠 받으면(since) Bitget이 마지막 마감 일봉을 덜 갱신된 값으로 줌
+            # (2026-12-06 종가 43,142 vs 실제 46,400 — 4시간봉은 이상 없음) → 최근 5봉은 since 없이 다시 받아 덮어씀
+            try:
+                rec = ex.fetch_ohlcv(msym, timeframe=timeframe, limit=5)
+                if rec:
+                    df = pd.concat([df, pd.DataFrame(rec, columns=["ts", "open", "high", "low", "close", "volume"])], ignore_index=True) \
+                        .drop_duplicates(subset="ts", keep="last").sort_values("ts").tail(limit).reset_index(drop=True)
+            except Exception as e:
+                print(f"[warn] {msym} 최근 일봉 다시 받기 실패: {e}")
         if mult != 1:   # 선물 표기(예: 1000PEPE) → 현물 단위
             df[["open", "high", "low", "close"]] = df[["open", "high", "low", "close"]].astype(float) / mult
             df["volume"] = df["volume"].astype(float) * mult
@@ -4380,6 +4404,73 @@ def macro_block_summary(blocks: List[Dict], tracks: List[Dict]) -> Dict:
             "peer": _track_part(peer), "since": t0}
 
 
+def fetch_onchain(days: int = 420) -> Optional[pd.DataFrame]:
+    """v35.6: CoinMetrics 무료 API에서 BTC 가격·시가총액·MVRV·유통량(일봉) → 실현가격 RP. 6시간 캐시, 실패하면 지난 값."""
+    c = _ONCHAIN_CACHE; now = utc_now()
+    if c["df"] is not None and c["at"] is not None and (now - c["at"]).total_seconds() < 6 * 3600:
+        return c["df"]
+    try:
+        r = requests.get(ONCHAIN_URL, timeout=20, params={
+            "assets": "btc", "metrics": "PriceUSD,CapMrktCurUSD,CapMVRVCur,SplyCur", "frequency": "1d",
+            "start_time": (now - pd.Timedelta(days=days)).strftime("%Y-%m-%d"), "page_size": 10000})
+        r.raise_for_status()
+        d = pd.DataFrame(r.json().get("data") or [])
+        d["time"] = pd.to_datetime(d["time"], utc=True).dt.tz_localize(None)
+        d = d.set_index("time").reindex(columns=["PriceUSD", "CapMrktCurUSD", "CapMVRVCur", "SplyCur"]).astype(float)
+        d["RP"] = d["CapMrktCurUSD"] / d["CapMVRVCur"] / d["SplyCur"]
+        if d["RP"].dropna().empty:
+            raise ValueError("실현가격 없음")
+        c.update(at=now, df=d)
+        return d
+    except Exception as e:
+        print(f"[warn] 온체인 자료 받기 실패: {e}")
+        return c["df"]
+
+
+def onchain_state(price_now: Optional[float] = None, bd: Optional[pd.DataFrame] = None) -> Dict:
+    """v35.6: BTC 실현가격(온체인 바닥선) 상태 — 바닥권(MVRV<1, 14일 안 재진입은 같은 구간) 시작·일수,
+    현물 분할매수 단계 가격(실현가격 × 1.0/0.9/0.8/0.7)과 닿았는지(일봉 종가 기준). 표시용 — 선물 추천 규칙에는 안 씀."""
+    if not ONCHAIN_ON:
+        return {}
+    d = fetch_onchain()
+    if d is None or d.empty:
+        return {}
+    try:
+        rp_s = d["RP"].dropna()
+        rp, rp_day = float(rp_s.iloc[-1]), rp_s.index[-1]
+        mv = (d["PriceUSD"] / d["RP"].ffill()).dropna()          # 일봉 종가 기준 MVRV
+        if bd is not None and len(bd):                            # CoinMetrics보다 새 Bitget 마감 일봉은 최근 실현가격으로
+            b = bd.assign(day=pd.to_datetime(bd["ts"]).dt.normalize()).set_index("day")["close"].astype(float)
+            newer = b[b.index > mv.index[-1]]
+            if len(newer):
+                mv = pd.concat([mv, newer / rp])
+        px = float(price_now) if price_now else float(d["PriceUSD"].dropna().iloc[-1])
+        mv_now = px / rp
+        today = utc_now().normalize()
+        below = mv[mv < 1].index
+        zone, start, min_mv = False, None, None
+        if len(below) and (today - below[-1]).days <= 14:   # 지난 바닥권이 14일 넘게 끝났으면 새 구간으로 봄
+            prev = below[-1]
+            for t in reversed(below[:-1]):
+                if (prev - t).days > 14:
+                    break
+                prev = t
+            zone, start, min_mv = True, prev, float(mv[prev:].min())
+        elif mv_now < 1:
+            zone, start, min_mv = True, today, None
+        out = {"rp": rp, "rp_day": str(rp_day.date()), "price": px, "mv": mv_now, "zone": bool(zone),
+               "start": str(start.date()) if start is not None else None,
+               "days": int((today - start).days + 1) if start is not None else 0, "min_mv": min_mv,
+               "levels": [{"lv": lv, "price": rp * lv, "hit": bool(zone and min_mv is not None and min_mv < lv)} for lv in ONCHAIN_LEVELS]}
+        if bd is not None and len(bd) >= 200:
+            cl = bd["close"].astype(float)
+            out["sma150"], out["sma200"] = float(cl.iloc[-150:].mean()), float(cl.iloc[-200:].mean())
+        return out
+    except Exception as e:
+        print(f"[warn] 온체인 상태 계산 실패: {e}")
+        return {}
+
+
 def btc_ma50_state(bd: Optional[pd.DataFrame]) -> Dict:
     """v35.5: BTC 마감된 일봉 종가가 50일선 위인지 (M3 'BTC 합의 때만 막기' 표시용 — 추천 규칙에는 안 씀)."""
     try:
@@ -4457,6 +4548,17 @@ def run_analysis(risk_cfg: Optional[RiskConfig] = None, progress_cb=None) -> Dic
     if risk_cfg is None:
         risk_cfg = RiskConfig(account_balance=1000, risk_per_trade_pct=1.0, max_concurrent_setups=10)
     inputs = collect_market_inputs()
+    onchain: Dict = {}
+    try:  # v35.6 온체인 바닥선(표시용) — 새 실전 기록에 그때 MVRV를 남겨 '바닥권 숏' 성적을 계속 확인
+        _px = float(inputs["btc_df"]["close"].iloc[-1])
+        try:   # 지금 가격(진행 중 봉의 종가 = split_live가 준 실시간 현재가)
+            if inputs.get("btc_live"):
+                _px = float(inputs["btc_live"])
+        except Exception:
+            pass
+        onchain = onchain_state(_px)
+    except Exception as e:
+        print(f"[warn] 온체인 상태 실패: {e}")
     prelim = compose_market_regime(inputs, None, commit=False)
     breaker = circuit_breaker_triggered(risk_cfg)
     all_setups: List[CoinSetup] = []
@@ -4606,7 +4708,12 @@ def run_analysis(risk_cfg: Optional[RiskConfig] = None, progress_cb=None) -> Dic
             print(f"[warn] 그림자 기록 저장 실패: {e}")
         stats["fingerprint"]["그림자 기록"] = f"스프링·20/50 재교차(진입 대상 아님) · 최근 3일 신호 {len(shadow_new)}"
     try:  # 새 추천 추적 (자동 중지된 신호도 계속 추적해야 성과 회복을 알 수 있음)
+        have_ = {t["key"] for t in tracks}
         track_new_setups(setups + paused, tracks)
+        if onchain.get("mv") is not None:      # v35.6: 그때 BTC MVRV(1 아래 = 온체인 바닥권)
+            for t in tracks:
+                if t["key"] not in have_ and "onchain_mv" not in t:
+                    t["onchain_mv"] = round(float(onchain["mv"]), 3)
         _save_tracks(tracks)
     except Exception as e:
         print(f"[warn] 실전 추적 저장 실패: {e}")
@@ -4632,6 +4739,11 @@ def run_analysis(risk_cfg: Optional[RiskConfig] = None, progress_cb=None) -> Dic
         print(f"[warn] BTC 일봉 받기 실패: {e}")
     btc50 = btc_ma50_state(bd_)
     macro_info["btc50"] = btc50
+    if onchain and bd_ is not None:
+        try:   # 마감 일봉으로 단계 닿음·150/200일선 보강
+            onchain = onchain_state(onchain.get("price"), bd_) or onchain
+        except Exception as e:
+            print(f"[warn] 온체인 보강 실패: {e}")
     mb_new: List[CoinSetup] = []
     if MACRO_BLOCK_TRACK:
         try:  # v35.5: 거시 필터로 막힌 신호 그림자 기록 — '필터가 없었다면'(진입 대상 아님)
@@ -4669,7 +4781,7 @@ def run_analysis(risk_cfg: Optional[RiskConfig] = None, progress_cb=None) -> Dic
     except Exception as e:
         print(f"[warn] FOMC 참고 계산 실패: {e}")
     return {"regime": regime, "breaker": breaker, "setups": setups, "all_setups": all_setups, "health": health,
-            "vol_skipped": skipped, "shadow_new": shadow_new, "macro_blocked": mb_new,
+            "vol_skipped": skipped, "shadow_new": shadow_new, "macro_blocked": mb_new, "onchain": onchain,
             "direction": direction, "event_drift": event_drift, "market_chop": chop_info,
             "trial": {fam: ("승격" if promoted.get(fam) else "시험 운용") for fam in TRIAL_FAMILIES},
             "new_families": {**{fam: ("정상 위험" if promoted.get(fam) else "위험 절반") for fam in NEW_FAMILY_RISK},

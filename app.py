@@ -64,7 +64,7 @@ def kst(ts) -> str:
     return (pd.Timestamp(ts) + pd.Timedelta(hours=9)).strftime("%H:%M")
 
 
-APP_VERSION = "2026-12-04 v35.5"    # 엔진(crypto_market_regime.APP_VERSION)과 항상 같은 값으로 올릴 것
+APP_VERSION = "2026-12-07 v35.7"    # 엔진(crypto_market_regime.APP_VERSION)과 항상 같은 값으로 올릴 것
 st.title("▲")
 _engine_ver = getattr(cmr, "APP_VERSION", None)
 st.caption(f"Bitget 선물용 · 스윙 신호 · 참고용(자동 주문 아님) · 버전 {APP_VERSION}")
@@ -660,7 +660,7 @@ macro_hours = regime.snapshot.get("macro_span_hours", 0.0)
 _ev_top = cmr.active_event()
 st.markdown(L.macro_strip_html(res, regime, cmr.event_text(_ev_top) if _ev_top else ""), unsafe_allow_html=True)
 with st.expander("🧭 거시 자세히 보기"):
-    _t1, _t2, _t3 = st.tabs(["방향·규칙", "흐름 차트", "세부 근거"])
+    _t1, _t2, _t3, _t4 = st.tabs(["방향·규칙", "흐름 차트", "세부 근거", "⛏ 온체인 바닥선"])
     with _t1:
         st.markdown(L.direction_html(res.get("direction") or {}, res.get("macro_filter")), unsafe_allow_html=True)
     with _t2:
@@ -685,6 +685,14 @@ with st.expander("🧭 거시 자세히 보기"):
         if "btc_d" not in regime.snapshot:
             st.caption("ⓘ 이번엔 도미넌스 자료를 못 받아 나머지 근거로 판단했어요.")
         st.markdown(L.regime_detail_html(regime), unsafe_allow_html=True)
+    with _t4:   # v35.6 온체인 바닥선(실현가격) — 표시용, 선물 추천 규칙에는 안 씀
+        try:
+            _ztr = [t for t in cmr.load_tracks() if t.get("onchain_mv") is not None and t["onchain_mv"] < 1]
+            _zs = {"long": cmr._track_part([t for t in _ztr if t["direction"] == "long"]),
+                   "short": cmr._track_part([t for t in _ztr if t["direction"] == "short"])} if _ztr else None
+            st.markdown(L.onchain_html(res.get("onchain") or {}, _zs), unsafe_allow_html=True)
+        except Exception as _e:
+            st.caption(f"온체인 표시 실패: {_e}")
 
 # ---------------------------------------------------------------- 서킷브레이커
 breaker = cmr.circuit_breaker_triggered(risk_cfg)
