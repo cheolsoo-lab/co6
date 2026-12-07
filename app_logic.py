@@ -964,6 +964,38 @@ def _reason_txt(r: dict) -> str:
     return f"{txt} → 오를 확률 {'높임 ↑' if r['c'] > 0 else '낮춤 ↓'}"
 
 
+def big_trend_html(oc: dict, lg: dict) -> str:
+    """v35.8 큰 흐름(6~12개월): 온체인 바닥권(MVRV<1 → 오름 쪽) + 그 밖엔 200일선. 과열(≥3)은 시기마다 뒤집혀 표시만.
+    사전 등록 dir 시험(교차 검토 확인): 200일선만 6개월 적중 62% → 바닥권 더하면 70%, 1년 56% → 69%. 1개월 이내는 '늘 오름' 수준 → 매매 규칙엔 안 씀."""
+    from crypto_market_regime import ONCHAIN_DIR_STATS as S, ONCHAIN_HOT
+    e = html.escape
+    mv = oc.get("mv")
+    if mv is not None and mv < 1:
+        v, col = f"오름 쪽 — 온체인 저평가 바닥권 (실현가격 {oc['rp']:,.0f} 아래 {mv - 1:+.0%}, MVRV {mv:.2f})", "#16a34a"
+        why = (f"과거 이런 날: 6개월 뒤 오른 비율 {S['low']['up180']:.0%} · 1년 뒤 {S['low']['up365']:.0%}(중앙값 {S['low']['med365']:+.0%}) "
+               f"— 모든 날은 {S['base180']:.0%}·{S['base365']:.0%}. 단, 그 전에 15~45% 더 빠진 적이 많아요. "
+               "할 일은 위 150일선 판단 그대로 — 일찍 사는 이득은 그 사이 낙폭으로 상쇄됐어요.")
+    elif lg.get("d_s200") is not None:
+        up = lg["d_s200"] >= 0
+        hot = mv is not None and mv >= ONCHAIN_HOT
+        v, col = (f"{'오름' if up else '내림'} 쪽 — BTC 200일선 {'위' if up else '아래'} ({lg['d_s200']:+.0%})"
+                  + (f" · 온체인 과열 구간(MVRV {mv:.2f})" if hot else (f" · 온체인 중립(MVRV {mv:.2f})" if mv is not None else ""))), "#6b7280"
+        why = "온체인이 바닥권이 아닐 땐 200일선만 봐요 — 이것만으로는 늘 '오름'이라고 하는 것보다 낫지 않았어요(참고 수준)."
+        if hot:
+            why += (f" 과열(MVRV ≥ {ONCHAIN_HOT:.0f})은 2014년 이후 1년 뒤 오른 비율 {S['hot']['up365']:.0%}였지만 "
+                    f"2010~13년엔 {S['hot']['up365_old']:.0%}로 엇갈려 방향 판단엔 안 써요.")
+    else:
+        return ('<div class="drow muted"><div class="h">큰 흐름 6~12개월</div><div class="v">계산 못 함</div>'
+                '<div class="s">온체인·BTC 일봉 자료를 받지 못했어요</div></div>')
+    proof = (f"시험(사전 등록·교차 검토, BTC 2014~): 200일선만 6개월 적중 {S['a180'][0]:.0%} → 바닥권 더하면 {S['a180'][1]:.0%}, "
+             f"1년 {S['a365'][0]:.0%} → {S['a365'][1]:.0%} (바뀐 날 있는 연도 {S['years180']}·{S['years365']}에서 나아짐). "
+             f"1주·1개월 적중은 {S['short'][0]:.0%}·{S['short'][1]:.0%}로 늘 '오름'({S['short_base'][0]:.0%}·{S['short_base'][1]:.0%})과 같아 "
+             "선물 진입·거시 필터엔 안 써요. 독립 사례는 바닥 4~5번뿐.")
+    return (f'<div class="drow"><div class="h">큰 흐름 6~12개월 · 온체인 + 200일선</div>'
+            f'<div class="v" style="color:{col}">{e(v)}</div><div class="s">{e(why)}</div>'
+            f'<div class="s" style="opacity:.75">{e(proof)}</div></div>')
+
+
 def direction_html(d: dict, macro_filter: Optional[Dict] = None) -> str:
     """v30 메인 거시 카드 — 검증을 통과한 것만 위에, 약한 참고는 아래로.
     ① BTC 보유 판단(150일선, 5년 검증 통과) ② 추천 신호 규칙(거시 필터, 검증 통과)
@@ -992,6 +1024,7 @@ def direction_html(d: dict, macro_filter: Optional[Dict] = None) -> str:
         hold = ('<div class="drow main"><div class="h">BTC 보유 판단 · 검증 통과</div><div class="v">계산 못 함</div>'
                 '<div class="s">BTC 일봉을 받지 못했어요 — 다음 분석 때 다시 계산해요</div></div>')
     rule = f'<div class="act" style="margin-top:10px">{macro_trade_line(macro_filter)}</div>'
+    big = big_trend_html((d or {}).get("onchain") or {}, (d or {}).get("long") or {})
     if mid.get("p") is not None:
         b = mid["bin"]
         two = (f'<div class="drow muted"><div class="h">앞으로 2주 · 참고(예측력 확인 안 됨)</div>'
@@ -1007,7 +1040,7 @@ def direction_html(d: dict, macro_filter: Optional[Dict] = None) -> str:
              f'<div class="s">5년 검증에서 어떤 지표도 50%(동전 던지기)를 넘지 못했어요'
              + (f' · 사실: 최근 3일 BTC {r3:+.1%}' if r3 is not None else "") + '</div></div>')
     return (f'<div class="regime" style="background:{bg};border-left:5px solid {col}">'
-            f'<div class="t">🧭 거시 방향 · 지금 할 일</div>{hold}{rule}{two}{short}'
+            f'<div class="t">🧭 거시 방향 · 지금 할 일</div>{hold}{rule}{big}{two}{short}'
             f'<div class="unver">지지·저항선, 추세선, 매물대, 오더블록, 피보나치, 라운드 넘버는 5년 검증(31개 코인)에서 아무 가격선보다 '
             f'반등을 더 잘 하지 않았어요 — 선에서의 반등을 미리 믿고 들어가지 마세요.</div></div>')
 

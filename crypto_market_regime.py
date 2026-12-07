@@ -42,7 +42,7 @@ except ImportError:
 # 0. 설정
 # --------------------------------------------------------------------------
 
-APP_VERSION = "2026-12-07 v35.7"          # 화면·검증 결과에 표시 — 새 파일이 반영됐는지 확인용
+APP_VERSION = "2026-12-07 v35.8"          # 화면·검증 결과에 표시 — 새 파일이 반영됐는지 확인용
 EXCHANGES = ["bitget", "okx", "binance"]          # 앞쪽일수록 우선 사용(Bitget = 실제 거래 거래소). 일부 거래소는 서버 지역에 따라 차단될 수 있음
 QUOTE = "USDT"
 TOP_N_BY_VOLUME = 100                             # 스캔 코인 수 = 합산 거래량 순위 상위 N개 (2년 검증: 1~100위 모든 구간 플러스)
@@ -225,6 +225,12 @@ MACRO_TRACK_FILE = "macro_block_tracking.json"
 ONCHAIN_ON = True
 ONCHAIN_URL = "https://community-api.coinmetrics.io/v4/timeseries/asset-metrics"
 ONCHAIN_LEVELS = (1.0, 0.9, 0.8, 0.7)          # MVRV 단계 = 실현가격 × 단계
+ONCHAIN_HOT = 3.0                              # v35.8: MVRV ≥ 3 = 과열(관례선, 고르지 않음)
+# v35.8 큰 흐름(6~12개월) 시험 결과 (dir_prereg.txt, BTC 2014~2026, 날 기준 · 겹치는 표본이라 독립 사례는 바닥 4~5번·과열 3번)
+#   과열(MVRV ≥ 3) 쪽은 2014~ 1년 뒤 38% 상승이지만 2010~13년엔 67%로 뒤집혀(교차 검토) 방향 판단에서 뺌 → 바닥권(MVRV < 1)만 씀.
+ONCHAIN_DIR_STATS = {"a180": (0.619, 0.695), "a365": (0.559, 0.687), "base180": 0.60, "base365": 0.67,
+                     "low": {"up180": 0.82, "up365": 0.99, "med365": 0.93}, "hot": {"up365": 0.38, "up365_old": 0.67},
+                     "short": (0.534, 0.547), "short_base": (0.53, 0.55), "years180": "7개 중 6", "years365": "7개 중 7"}
 ONCHAIN_HISTORY = [  # 연구 onc: MVRV<1 구간 (시작, 아래 일수, 이탈 종가, 이탈 뒤 추가 하락, 바닥까지 일수, 최저 MVRV, 1년 뒤)
     ("2011-09-09", 114, 5, -0.58, 70, 0.39, 1.21), ("2012-02-14", 38, 4, -0.05, 2, 0.85, 4.50),
     ("2014-10-04", 4, 329, -0.02, 1, 0.93, -0.27), ("2014-10-29", 6, 334, -0.03, 4, 0.96, -0.06),
@@ -4775,6 +4781,8 @@ def run_analysis(risk_cfg: Optional[RiskConfig] = None, progress_cb=None) -> Dic
         direction = macro_direction(inputs["btc_df"], bd_, LAST_LOADED, macro_now)
     except Exception as e:
         print(f"[warn] 거시 방향 계산 실패: {e}")
+    if onchain:   # v35.8: 6~12개월 큰 흐름 판단에 온체인(MVRV) 더함 — 표시용(사전 등록 dir 시험: 180·365일 적중 향상 통과)
+        direction["onchain"] = onchain
     event_drift = None
     try:  # v32.3 FOMC 선반영 참고 (표시용 — 추천 규칙·리스크에는 안 씀)
         event_drift = fomc_drift_info(inputs["btc_df"], LAST_LOADED)
