@@ -64,7 +64,12 @@ def kst(ts) -> str:
     return (pd.Timestamp(ts) + pd.Timedelta(hours=9)).strftime("%H:%M")
 
 
-APP_VERSION = "2026-12-07 v35.8"    # 엔진(crypto_market_regime.APP_VERSION)과 항상 같은 값으로 올릴 것
+# v35.9: Streamlit 새 버전은 use_container_width를 없애는 중(경고 → 제거 예정) — 설치된 버전에 맞는 인자를 씀
+try:
+    _WIDE = {"width": "stretch"} if tuple(int(x) for x in st.__version__.split(".")[:2]) >= (1, 50) else {"use_container_width": True}
+except Exception:
+    _WIDE = {"use_container_width": True}
+APP_VERSION = "2026-12-14 v35.10"    # 엔진(crypto_market_regime.APP_VERSION)과 항상 같은 값으로 올릴 것
 st.title("▲")
 _engine_ver = getattr(cmr, "APP_VERSION", None)
 st.caption(f"Bitget 선물용 · 스윙 신호 · 참고용(자동 주문 아님) · 버전 {APP_VERSION}")
@@ -99,7 +104,7 @@ try:
 except Exception:
     _gh_tok, _gh_gist = "", ""
 cmr.configure_cloud_store(_gh_tok, _gh_gist)
-if cmr.CLOUD["enabled"] and cmr.CLOUD["restored"] is None:
+if cmr.CLOUD["enabled"] and cmr.CLOUD["restored"] is None and time.time() - cmr.CLOUD.get("restore_fail_at", 0.0) > 300:
     with store["lock"]:
         store["cloud_msg"] = cmr.cloud_restore()
         store["lab_cfg_loaded"] = False   # 내려받은 연구실 설정을 다시 읽도록
@@ -217,7 +222,7 @@ def render_lab() -> None:
     days = {"1년": 365, "2년": 730}[period]
     est = max(1, round(n_coins * (6 if tf == "4h" else 20) * days / 365 / 60))
     st.caption(f"{cmr.tf_label(tf)} 기준 · 예상 소요 약 {est}분 이상(데이터 받는 시간 포함) · 화면을 켜둔 채 기다려주세요")
-    if st.button("▶ 연구실 실행", type="primary", use_container_width=True):
+    if st.button("▶ 연구실 실행", type="primary", **_WIDE):
         prog = st.progress(0.0, text="과거 데이터 받는 중...")
 
         def cb(i: int, n: int, sym: str) -> None:
@@ -258,7 +263,7 @@ def render_lab() -> None:
     rows = [{"판정": r["verdict"], "후보": r["name"], "종류": r["kind"], "개발 구간": r["dev"], "확인 구간": r["hold"],
              "거래량 구간": r["tiers"], "통과 시 적용": r["apply"],
              "미충족 기준": ", ".join(k for k, v in r["checks"].items() if not v) or "-"} for r in lab["rows"]]
-    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+    st.dataframe(pd.DataFrame(rows), hide_index=True, **_WIDE)
     st.caption("✅ 통과: 모든 기준 충족 → 정상 리스크 · 🧪 시험 운용: 개발·확인 구간 기준은 넘었지만 표본·우연 확률 등 "
                "일부 미달 → 리스크 ¼로 실전 투입, 실전 30건이 기준선 안이면 자동 승격 · 🟡 보류(표시): 참고만 · ❌ 탈락")
 
@@ -269,7 +274,7 @@ def render_lab() -> None:
     cfg = lab["config"]
     if any(r["verdict"].startswith(("✅", "🧪")) for r in lab["rows"] if r.get("kind") != "v27 매매법"):
         st.markdown("**추천 설정:** " + cmr.lab_config_text(cfg))
-        if st.button("✔ 이 설정 적용", use_container_width=True):
+        if st.button("✔ 이 설정 적용", **_WIDE):
             cmr.apply_lab_config(cfg)
             store["lab_cfg"], store["force_rescan"] = cfg, True
             add_ = set()   # 신고점 돌파는 자동으로 켜지 않음 (1시간 안 진입이 필요해 수동 운용에 부적합)
@@ -304,7 +309,7 @@ def render_lab() -> None:
     with t1:
         st.caption("기준 전략(박스 돌파) 거래를 거래량 구간·방향·진입 시점 변동성으로 나눠 본 결과")
         for by in ("tier", "direction", "vol"):
-            st.dataframe(cmr.backtest_group_table(base_tr, by), hide_index=True, use_container_width=True)
+            st.dataframe(cmr.backtest_group_table(base_tr, by), hide_index=True, **_WIDE)
         st.markdown(cmr.suggest_scan_count(base_tr, {"돌파"}))
     with t2:
         st.caption("이 내용을 복사해서 보내주시면 결과를 해석해 드릴게요.")
@@ -320,7 +325,7 @@ def render_hourly_vol() -> None:
     h1, h2 = st.columns(2)
     hv_n = h1.slider("분석 코인 수", 5, 20, 10, key="hv_n", help="BTC + 거래량 상위 코인")
     hv_days = h2.selectbox("기간", [30, 60, 90], index=1, key="hv_days", format_func=lambda d: f"최근 {d}일")
-    if st.button("▶ 시간대 분석", use_container_width=True):
+    if st.button("▶ 시간대 분석", **_WIDE):
         prog = st.progress(0.0, text="1시간봉 받는 중...")
 
         def cb(i: int, n: int, sym: str) -> None:
@@ -358,7 +363,7 @@ def render_macro_validation() -> None:
     m1, m2 = st.columns(2)
     mv_n = m1.slider("검증 코인 수", 10, 30, 20, key="mv_n", help="알트 지수·50일선 참여도 계산용")
     mv_h = m2.selectbox("판정 뒤 관찰 기간", [3, 7, 14], index=1, key="mv_h", format_func=lambda d: f"{d}일")
-    if st.button("▶ 거시 방향 검증", use_container_width=True):
+    if st.button("▶ 거시 방향 검증", **_WIDE):
         prog = st.progress(0.0, text="일봉 받는 중...")
 
         def cb(i: int, n: int, sym: str) -> None:
@@ -385,7 +390,7 @@ def render_macro_validation() -> None:
     st.dataframe(pd.DataFrame([{"판정": kr[r["state"]], "일수": r["days"], "알트 지수 평균": f"{r['alt_mean']:+.1%}",
                                 "알트 오른 비율": f"{r['alt_up']:.0%}", "BTC 평균": f"{r['btc_mean']:+.1%}",
                                 "BTC 오른 비율": f"{r['btc_up']:.0%}"} for r in v["all"]]),
-                 hide_index=True, use_container_width=True)
+                 hide_index=True, **_WIDE)
     st.markdown("\n".join(f"- {x}" for x in cmr.macro_validation_lines(v)))
     st.caption("ⓘ 과거로 재현할 수 있는 일봉 근거(BTC 일봉·알트 지수·알트/BTC·ETH/BTC·50일선 참여도, 실제 판정의 약 75%)만 "
                "검증해요. 4시간봉 근거와 도미넌스 기록은 과거 데이터가 없어 제외돼요.")
@@ -404,7 +409,7 @@ def render_export_perp() -> None:
                f"예상 크기 약 {max(2, round(p_n * _y * (0.03 + (0.015 if p_mark else 0)) + 1))}MB")
     st.caption("⏳ PC에서 받으세요(폰 서버는 해외라 Bitget 응답이 제한될 수 있어요). 도중에 끊겨도 같은 설정으로 다시 누르면 "
                "12시간 안에 받은 코인은 건너뛰고 이어서 받아요.")
-    if st.button("▶ 선물 데이터 만들기", use_container_width=True):
+    if st.button("▶ 선물 데이터 만들기", **_WIDE):
         prog = st.progress(0.0, text="Bitget 선물 데이터 받는 중...")
 
         def cb(i: int, n: int, sym: str) -> None:
@@ -426,7 +431,7 @@ def render_export_perp() -> None:
         st.code(store["export_perp_error"], language=None)
     if store.get("export_perp"):
         st.download_button(f"⬇ 다운로드 ({len(store['export_perp']) / 1e6:.1f}MB)", data=store["export_perp"],
-                           file_name=store["export_perp_name"], mime="application/zip", use_container_width=True)
+                           file_name=store["export_perp_name"], mime="application/zip", **_WIDE)
         st.caption("받은 zip 파일을 그대로 Claude 대화창에 올려주세요. 압축을 풀 필요 없어요.")
 
 
@@ -446,7 +451,7 @@ def render_export_taker() -> None:
                f"(25MB가 넘으면 기간이나 코인 수를 줄여 주세요)")
     st.caption("⏳ PC에서만 받을 수 있어요(폰 서버는 미국이라 Binance가 막혀 있어요). Binance에 없는 코인은 빠져요. "
                "도중에 끊겨도 같은 설정으로 다시 누르면 12시간 안에 받은 코인은 건너뛰어요.")
-    if st.button("▶ 시장가 매수 거래량 받기", use_container_width=True, disabled=not mk):
+    if st.button("▶ 시장가 매수 거래량 받기", **_WIDE, disabled=not mk):
         prog = st.progress(0.0, text="Binance 데이터 받는 중...")
 
         def cb(i: int, n: int, sym: str) -> None:
@@ -472,7 +477,7 @@ def render_export_taker() -> None:
         nm = "현물" if m == "spot" else "선물"
         st.download_button(f"⬇ {nm} 다운로드 ({len(data) / 1e6:.1f}MB)", data=data, key=f"dl_taker_{m}",
                            file_name=f"taker_{m}_{store.get('export_taker_stamp', '')}.zip",
-                           mime="application/zip", use_container_width=True)
+                           mime="application/zip", **_WIDE)
     if store.get("export_taker"):
         st.caption("받은 zip 파일을 그대로 Claude 대화창에 올려주세요(현물·선물 둘 다). 압축을 풀 필요 없어요.")
 
@@ -516,7 +521,7 @@ def render_export() -> None:
         st.caption("⏳ 3·5년은 오래 걸려요. 도중에 화면이 꺼져 끊겨도 같은 설정으로 다시 누르면, 12시간 안에 받아 둔 코인은 "
                    "건너뛰고 이어서 받아요. 오래된 코인만 5년치가 있고, 최근 상장 코인은 상장일부터 들어가요. "
                    "1시간봉은 이미 받은 2년 파일에 있으니 빼는 게 좋아요(업로드 크기).")
-    if st.button("▶ 데이터 만들기", use_container_width=True):
+    if st.button("▶ 데이터 만들기", **_WIDE):
         prog = st.progress(0.0, text="데이터 받는 중...")
 
         def cb(i: int, n: int, sym: str) -> None:
@@ -539,7 +544,7 @@ def render_export() -> None:
         st.code(store["export_error"], language=None)
     if store.get("export"):
         st.download_button(f"⬇ 다운로드 ({len(store['export']) / 1e6:.1f}MB)", data=store["export"],
-                           file_name=store["export_name"], mime="application/zip", use_container_width=True)
+                           file_name=store["export_name"], mime="application/zip", **_WIDE)
         st.caption("받은 zip 파일을 그대로 Claude 대화창에 올려주세요. 압축을 풀 필요 없어요.")
 
 
@@ -626,7 +631,7 @@ def wait_scan(job: dict) -> None:
 
 
 top_l, top_r = st.columns([3, 2])
-refresh = top_r.button("🔄 새로 분석", type="primary", use_container_width=True)
+refresh = top_r.button("🔄 새로 분석", type="primary", **_WIDE)
 _job = store.get("scan_job") or {}
 if _job.get("running"):            # 다른 기기·이전 화면에서 시작한 분석이 진행 중이면 이어서 보여줌
     wait_scan(_job)
@@ -696,9 +701,9 @@ with st.expander("🧭 거시 자세히 보기"):
 
 # ---------------------------------------------------------------- 서킷브레이커
 breaker = cmr.circuit_breaker_triggered(risk_cfg)
-if breaker:
-    st.error(f"🛑 {breaker}\n\n손실 만회 목적의 추가 진입이 계좌를 가장 크게 망가뜨립니다. 오늘은 쉬세요.")
-    st.stop()
+if breaker:   # v35.9: 신규 진입 카드만 숨김 — 보유 포지션 관리표·기록·매매 결과 입력은 계속 보여야 손절·기한을 놓치지 않음
+    st.error(f"🛑 {breaker}\n\n손실 만회 목적의 추가 진입이 계좌를 가장 크게 망가뜨립니다. 오늘은 새 진입을 쉬세요. "
+             "(아래 보유 포지션 관리는 계속 확인하세요)")
 
 
 # ---------------------------------------------------------------- 추천 (가격만 자동 갱신)
@@ -726,6 +731,10 @@ def live_refresh_if_due() -> None:
 
 
 def render(items: list, slots: int = 10 ** 6) -> None:
+    if breaker:   # v35.9: 손실 한도 — 새 진입 카드 숨김
+        if items:
+            st.caption(f"🛑 손실 한도라 새 진입 카드 {len(items)}개를 숨겼어요.")
+        return
     ev = cmr.active_event()
     drift_ = (store.get("result") or {}).get("event_drift")   # v32.3 FOMC 선반영 참고(표시만)
     for k, s in enumerate(items):
@@ -946,7 +955,7 @@ def render_simulator() -> None:
                               help="기본값은 연구실 결과의 예상 빈도 × 스캔 코인 수. 1일 1거래면 365")
         rk = g4.number_input("거래당 리스크 (%)", min_value=0.1, max_value=5.0, value=float(risk_pct), step=0.1, key="sim_rk")
         st.caption(f"거래 결과 출처: {src}")
-        if st.button("▶ 시뮬레이션", use_container_width=True):
+        if st.button("▶ 시뮬레이션", **_WIDE):
             end = pd.Timestamp("2030-12-31" if until.startswith("2030") else "2032-12-31")
             years = max((end - pd.Timestamp.now()) / pd.Timedelta("365.25D"), 0.25)
             with st.spinner("계산 중..."):
@@ -959,7 +968,7 @@ def render_simulator() -> None:
         yrs = [f"{y:.2f}년 후" if y != int(y) else f"{int(y)}년 후" for y in o["year"]]
         st.dataframe(pd.DataFrame({"시점": yrs, "하위 10%": [f"${x:,.0f}" for x in o["p10"]],
                                    "중앙값": [f"${x:,.0f}" for x in o["p50"]], "상위 10%": [f"${x:,.0f}" for x in o["p90"]]}),
-                     hide_index=True, use_container_width=True)
+                     hide_index=True, **_WIDE)
         st.markdown(f"- {sim['until']}까지 거래 {o['n_trades']:,}건 · 입금 총액 ${o['deposited']:,.0f}\n"
                     f"- 목표(500억 원 ≈ ${cmr.GOAL_USD / 1e6:.1f}M) 도달 확률 **{o['hit']:.1%}** · "
                     f"한때 고점 대비 90% 이상 잃을 확률 **{o['ruin']:.1%}**")
@@ -1068,7 +1077,7 @@ def render_longterm_section(setups, watch) -> None:
                      "지금 앱": "🔔 신호" if x["s"] in sig_syms else ("알림 대기" if x["s"] in watch_syms else "")}
                     for x in cur["sel"]]
             if rows:
-                st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+                st.dataframe(pd.DataFrame(rows), hide_index=True, **_WIDE)
             else:
                 st.write("이번 달은 조건에 맞는 코인이 없어요.")
             st.caption("수렴 = 최근 3개월 폭 ÷ 최근 12개월 폭(월봉, 작을수록 좁게 뭉침 · 스캔 코인 중 하위 1/3) · 고점 후 = "
@@ -1082,11 +1091,11 @@ def render_longterm_section(setups, watch) -> None:
                     "150일선 위에서만": _pct(r_["ma"]), "스캔 코인 전체": _pct(r_["uni"]), "차이": _pct(r_["diff"]),
                     "앱 신호 R 명단": (f"{r_['sig_in'][1]:+.2f} ({r_['sig_in'][0]}건)" if r_["sig_in"][0] else "-"),
                     "앱 신호 R 나머지": (f"{r_['sig_out'][1]:+.2f} ({r_['sig_out'][0]}건)" if r_["sig_out"][0] else "-")}
-                    for r_ in reversed(trk["rows"])]), hide_index=True, use_container_width=True)
+                    for r_ in reversed(trk["rows"])]), hide_index=True, **_WIDE)
                 st.markdown(f"- {cmr.longterm_judge_text(trk['judge'])}")
                 if trk.get("detail"):
                     st.markdown(f"**{trk['rows'][-1]['month']} 명단 코인별**")
-                    st.dataframe(pd.DataFrame(trk["detail"]), hide_index=True, use_container_width=True)
+                    st.dataframe(pd.DataFrame(trk["detail"]), hide_index=True, **_WIDE)
                 st.caption(f"마지막 계산 {kst(trk['at'])} · {LT_TRACK_HOURS}시간마다 다시 계산"
                            + ("" if trk.get("prices_ok") else " · ⚠️ 현재가를 못 받아 수익이 비어 있어요"))
         elif not job.get("running"):
@@ -1106,11 +1115,13 @@ def render_longterm_section(setups, watch) -> None:
 
 def render_held(key: str) -> None:
     """v35.3 📌 보유 포지션 관리표(수동 거래용). 추천대로 들어갔다면 지금 걸어 둘 주문과 할 일."""
-    with store["lock"]:
+    if store["lock"].acquire(timeout=3):   # v35.9: 연구실·내보내기 같은 긴 작업 중이면 기다리지 않고 저장된 기록으로 보여줌
         try:
             store["track_refresh"] = cmr.refresh_tracks()
         except Exception as _e:
             print(f"[warn] 추적 갱신 실패: {_e}")
+        finally:
+            store["lock"].release()
     rows_ = L.manage_pick(cmr.load_tracks())     # v35.4: 보유·대기 + 최근 36시간 안에 청산·미체결된 것
     if not rows_:
         return
@@ -1149,12 +1160,12 @@ def render_held(key: str) -> None:
     if view.startswith("📱"):
         st.markdown(L.manage_cards_html(df_all, need, urg), unsafe_allow_html=True)
     elif view.startswith("🔢"):     # 정렬·CSV 내려받기가 되는 표
-        st.dataframe(sty, hide_index=True, use_container_width=True)
+        st.dataframe(sty, hide_index=True, **_WIDE)
     else:
         st.markdown(L.manage_table_html(df_all, need, urg), unsafe_allow_html=True)
     chk = max(((t.get("checked", "") or "") for t in held), default="")
-    st.caption("빨강 = 바로 할 일 · 노랑 = 할 일 · 회색 = 최근 정리됨(36시간 표시) · 손절가 = 지금 걸어 둘 손절 주문 · "
-               "불타기 = 목표1에 처음 수량의 0.5배, 그때 전체 손절은 '목표1 − 0.5 ATR'과 본전 중 유리한 쪽 → 이후 같은 추적 손절"
+    st.caption("빨강 = 바로 할 일 · 노랑 = 할 일 · 회색 = 최근 정리됨(36시간 표시, 할 일 아래) · 손절가 = 지금 걸어 둘 손절 주문 · "
+               "불타기(박스 돌파·되돌림·눌림목만) = 목표1에 내 진입 수량의 0.5배, 목표1에 닿으면 손절은 본전 → 그 봉 마감 뒤 추적 손절"
                + (f" · 실시간 가격 {kst(store['held_px']['at'])}" if live_ and store.get("held_px") else "")
                + (f" · 기록 계산 {kst(chk)}" if chk else ""))
     if not held:
@@ -1184,7 +1195,7 @@ def render_today() -> None:
                    key=L.sort_key, reverse=True)
     waiting = [s for s in setups if s.live_status == "chase" and not _mk(s)]
     slots = cmr.available_slots(risk_cfg)
-    todo = ready[:slots] if slots > 0 else []
+    todo = ready[:slots] if slots > 0 and not breaker else []   # v35.9: 손실 한도면 오늘 새 진입 0
     pf = get_portfolio()
     watch = (r.get("filter_stats") or {}).get("watchlist") or []
     sig_notional = sig_risk = 0.0
@@ -1293,7 +1304,7 @@ if _tracks:
                    "자동 계산해요. 과거 검증이 아니라 지금 시장에서의 성과예요.")
         rows_, notes_ = cmr.tracking_summary(_tracks, cmr.load_lab_reference())
         if rows_:
-            st.dataframe(pd.DataFrame(rows_), hide_index=True, use_container_width=True)
+            st.dataframe(pd.DataFrame(rows_), hide_index=True, **_WIDE)
         for n_ in notes_:
             st.markdown(f"- {n_}")
         # v30.2: 진행 중(대기·보유)은 전부 + 끝난 기록은 최근 30건. 코인 이름으로 찾기 (예전엔 최근 12건만 보여서
@@ -1315,7 +1326,7 @@ if _tracks:
                    "확인": (pd.Timestamp(t["checked"]) + pd.Timedelta(hours=9)).strftime("%m-%d %H:%M") if t.get("checked") else ""}
                   for t in show_]
         if recent:
-            st.dataframe(pd.DataFrame(recent), hide_index=True, use_container_width=True)
+            st.dataframe(pd.DataFrame(recent), hide_index=True, **_WIDE)
         elif q_t:
             st.warning(f"{q_t}: 추적 기록이 없어요. 아래 '추적에 안 보이는 추천 다시 찾기'로 넣을 수 있어요.")
         st.caption("ⓘ 보유 중인 R은 마지막 4시간봉 종가 기준(아직 안 끝난 값). 'R'·'청산'은 Bitget 선물 완성봉으로 계산하고, "
@@ -1340,7 +1351,7 @@ if _skips:
                        round(t["live"]["R_now"], 2) if t.get("live") and t["live"].get("R_now") is not None else None),
                    "청산": t.get("reason", "")}
                   for t in sorted(_skips, key=lambda t: str(t["signal_ts"]), reverse=True)[:60]]
-        st.dataframe(pd.DataFrame(rows_s), hide_index=True, use_container_width=True)
+        st.dataframe(pd.DataFrame(rows_s), hide_index=True, **_WIDE)
 
 # v35.5: 🚧 거시 필터로 막힌 신호 기록 — '필터가 없었다면', 진입 대상 아님
 _mbs = cmr.load_tracks(cmr.MACRO_TRACK_FILE)
@@ -1370,7 +1381,7 @@ if _mbsum and _mbsum["rows"]:
                        round(t["live"]["R_now"], 2) if t.get("live") and t["live"].get("R_now") is not None else None),
                    "청산": t.get("reason", "")}
                   for t in sorted(_mbsum["rows"], key=lambda t: str(t["signal_ts"]), reverse=True)[:60]]
-        st.dataframe(pd.DataFrame(rows_m), hide_index=True, use_container_width=True)
+        st.dataframe(pd.DataFrame(rows_m), hide_index=True, **_WIDE)
 
 # v33: 👻 그림자 기록 — 스프링(박스 상단 확인) · 20/50 눌림 재교차, 진입 대상 아님
 _shadows = cmr.load_tracks(cmr.SHADOW_TRACK_FILE)
@@ -1399,7 +1410,7 @@ with st.expander(f"👻 그림자 기록 ({len(_shadows)}건 · 스프링 · 20/
                        round(t["live"]["R_now"], 2) if t.get("live") and t["live"].get("R_now") is not None else None),
                    "청산": t.get("reason", "")}
                   for t in sorted(_shadows, key=lambda t: str(t["signal_ts"]), reverse=True)[:80]]
-        st.dataframe(pd.DataFrame(rows_h), hide_index=True, use_container_width=True)
+        st.dataframe(pd.DataFrame(rows_h), hide_index=True, **_WIDE)
 
 # v35: 💸 펀딩 쏠림 실전 기록 — 쏠림(위험 ½) 추천과 나머지의 실전 성적을 따로 보여 줌
 if getattr(cmr, "FUNDING_CROWD", False):
@@ -1422,7 +1433,7 @@ if getattr(cmr, "FUNDING_CROWD", False):
                        "쏠림": "예" if t.get("funding_crowd") else "", "상태": t["status"],
                        "R": t.get("R") if t["status"] == "종료" else None}
                       for t in sorted(_ft, key=lambda t: str(t["signal_ts"]), reverse=True)[:60]]
-            st.dataframe(pd.DataFrame(rows_f), hide_index=True, use_container_width=True)
+            st.dataframe(pd.DataFrame(rows_f), hide_index=True, **_WIDE)
 
 # v35.1: 🔄 30일 되돌림 전진 시험 — 규칙을 고정해 두고 앞으로의 결과로만 판정 (기록·표시만, 매매에 안 씀)
 with st.expander("🔄 30일 되돌림 전진 시험 (기록만 · 매매에 안 씀)"):
@@ -1430,7 +1441,7 @@ with st.expander("🔄 30일 되돌림 전진 시험 (기록만 · 매매에 안
                f"규칙을 고정해 두고 {cmr.REVERSAL_START}부터 매주 일요일(UTC) 기준으로 코인 10개({', '.join(cmr.REVERSAL_COINS)})의 결과만 모아 판정해요. "
                f"판정: 기준일 {cmr.REVERSAL_WEEKS}개 결과가 다 나오면 한 번 — 합친 순위상관 ≤ {cmr.REVERSAL_IC_MAX} 이고 음수 코인 "
                f"{cmr.REVERSAL_NEG_COINS}개 이상이면 '되돌림 확인'(그때 매매 규칙 후보로 따로 검증).")
-    _rk = "rev_" + str(pd.Timestamp.utcnow().date())
+    _rk = "rev_" + str(cmr.utc_now().date())
     if st.button("현황 계산", key="rev_btn") or _rk in st.session_state:
         try:
             if _rk not in st.session_state:
@@ -1449,7 +1460,7 @@ with st.expander("🔄 30일 되돌림 전진 시험 (기록만 · 매매에 안
                 _df_rv = pd.DataFrame([{"기준일": r["base"].strftime("%Y-%m-%d"), "코인": r["coin"], "지난 30일": f"{(math.exp(r['past']) - 1) * 100:+.1f}%",
                                         "다음 30일": ("—" if r["next"] is None else f"{(math.exp(r['next']) - 1) * 100:+.1f}%")}
                                        for r in sorted(_rv["rows"], key=lambda r: (r["base"], r["coin"]), reverse=True)[:40]])
-                st.dataframe(_df_rv, hide_index=True, use_container_width=True)
+                st.dataframe(_df_rv, hide_index=True, **_WIDE)
             if _rv["missing"]:
                 st.caption("Bitget에서 못 받은 코인: " + ", ".join(_rv["missing"]))
         except Exception as e:

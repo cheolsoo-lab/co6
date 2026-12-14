@@ -19,6 +19,7 @@ crypto_market_regime.py
 작성 방식: 단일 파일, 모듈형 함수 구성. main() 에서 전체 파이프라인을 한 번에 실행합니다.
 """
 
+import io
 import time
 import json
 import re
@@ -42,7 +43,7 @@ except ImportError:
 # 0. 설정
 # --------------------------------------------------------------------------
 
-APP_VERSION = "2026-12-07 v35.8"          # 화면·검증 결과에 표시 — 새 파일이 반영됐는지 확인용
+APP_VERSION = "2026-12-14 v35.10"          # 화면·검증 결과에 표시 — 새 파일이 반영됐는지 확인용
 EXCHANGES = ["bitget", "okx", "binance"]          # 앞쪽일수록 우선 사용(Bitget = 실제 거래 거래소). 일부 거래소는 서버 지역에 따라 차단될 수 있음
 QUOTE = "USDT"
 TOP_N_BY_VOLUME = 100                             # 스캔 코인 수 = 합산 거래량 순위 상위 N개 (2년 검증: 1~100위 모든 구간 플러스)
@@ -57,7 +58,8 @@ OHLCV_LIMIT = 600                                 # 4h 캔들 개수 (EMA200이 
 HTF_LIMIT = 300                                   # 일봉 캔들 개수 (일봉 EMA200용)
 ADX_TREND_MIN = 25.0                              # 추세 판정: Wilder ADX 최소값
 ER_TREND_MIN = 0.20                               # 추세 판정: 효율비율(50봉 순이동 ÷ 총이동) 최소값
-MIN_QUOTE_VOLUME_USDT = 3_000_000                 # 24h 거래대금 최소 — 유동성 얇아 휘둘리기 쉬운 코인 제외
+MIN_QUOTE_VOLUME_USDT = 0                         # v35.10: 24h 거래대금 하한 없음 → 거래대금 상위 100개(검증 liq2·liq3: 300만$보다 4칸 모두 높음)
+                                                  # (예전 300만$. 스프레드 0.3% 초과 제외·주문 ≤ 거래대금 0.1% 상한은 그대로)
 STOP_BUFFER_ATR = 0.3                             # 손절을 뻔한 구조 레벨(오더블록·박스 끝)보다 이만큼 더 바깥에
 MIN_STOP_ATR = 1.0                                # 손절폭 최소값 — 너무 좁은 손절은 노이즈·손절 사냥에 취약
 CHASE_ATR = 0.5                                   # 현재가가 진입가에서 이만큼(ATR 배수) 넘게 벗어나면 '추격 구간'
@@ -845,9 +847,11 @@ class MarketRegime:
 
 def fetch_btc_daily_trend() -> RegimeType:
     """BTC 일봉(HTF) 추세. 한 거래소가 막혀도 다음 거래소로 순차 시도."""
-    for ex_id in EXCHANGES:
+    for ex_id in EXCHANGES:   # v35.9: get_htf_trend는 실패해도 예외를 안 던져 다음 거래소로 안 넘어갔음 → 자료를 직접 확인
         try:
-            return get_htf_trend(ex_id, f"BTC/{QUOTE}", "1d")
+            d = drop_unclosed(fetch_ohlcv(ex_id, f"BTC/{QUOTE}", timeframe="1d", limit=HTF_LIMIT), "1d")
+            if d is not None and len(d) >= 60:
+                return classify_price_trend(d)
         except Exception:
             continue
     return "sideways"
@@ -969,15 +973,20 @@ def macro_extras_from_loaded(loaded: Dict[str, tuple], btc_df: pd.DataFrame) -> 
     b50, above_pct, n50 = _breadth50(closes)
     if b50 is not None and n50 >= 10:
         out.update(b50=b50, b50_above_pct=above_pct, b50_n=n50)
+    bdl = None
+    try:   # v35.9: 일봉 근거용 긴 BTC 일봉(실패하면 예전처럼 4시간봉 묶음)
+        bdl = drop_unclosed(fetch_ohlcv("bitget", f"BTC/{QUOTE}", "1d", 300), "1d")
+    except Exception as e:
+        print(f"[warn] BTC 일봉(거시 점수용) 받기 실패: {e}")
     try:
-        out["hist"] = _macro_history(btc_df, alt, closes)
+        out["hist"] = _macro_history(btc_df, alt, closes, btc_daily=bdl)
     except Exception as e:
         print(f"[warn] 시장 흐름 계산 실패: {e}")
     return out
 
 
 def _macro_history(btc_df: pd.DataFrame, alt: Optional[pd.DataFrame], closes: Dict[str, pd.Series],
-                   days: int = 45) -> Dict:
+                   days: int = 45, btc_daily: Optional[pd.DataFrame] = None) -> Dict:
     """최근 흐름: 일봉 근거(BTC 일봉·알트 지수·알트/BTC·ETH/BTC·50일선 위 비율)로 날마다 거시 점수를 다시 계산.
     4시간봉 근거와 도미넌스 기록은 일별로 재현할 수 없어 빠짐(메인 판정의 약 75% 근거)."""
     per_day = max(1, int(pd.Timedelta("1D") / pd.Timedelta(TIMEFRAME)))
@@ -988,6 +997,13 @@ def _macro_history(btc_df: pd.DataFrame, alt: Optional[pd.DataFrame], closes: Di
     dates = btc_ohlc.index
     comp: Dict[str, pd.Series] = {"daily": pd.Series([_TREND_NUM[x] for x in trend_series(btc_ohlc.reset_index())],
                                                      index=dates)}
+    if btc_daily is not None and len(btc_daily) >= 250:
+        # v35.9: 4시간봉 600개(≈100일)를 일봉으로 묶으면 200일 지수이평이 자리를 못 잡아(검증은 약 990일) 일봉 근거가
+        # 날짜의 약 2.6%에서 달라졌음 → 마감된 BTC 일봉 300개로 같은 규칙 계산
+        bdd = btc_daily.reset_index(drop=True)
+        long_ = pd.Series([_TREND_NUM[x] for x in trend_series(bdd)], index=pd.to_datetime(bdd["ts"]).dt.normalize())
+        long_ = long_[~long_.index.duplicated(keep="last")]
+        comp["daily"] = long_.reindex(dates).fillna(comp["daily"])
     alt_c = None
     if alt is not None and len(alt) >= 60:
         alt_c = alt.set_index("ts")["close"].reindex(dates).ffill()
@@ -1459,7 +1475,7 @@ def _volume_list(exchange_id: str, top_n: int) -> List[tuple]:
                               "with_vol": n_vol, "btc": f"BTC/{QUOTE}" in usdt_pairs}
     # 거래대금 정보를 주지 않는 거래소면 필터를 건너뜀 (전부 0으로 보여 통째로 빠지는 것 방지)
     if n_vol >= 10:
-        ranked = [sym for sym in ranked if qv(sym) >= MIN_QUOTE_VOLUME_USDT]
+        ranked = [sym for sym in ranked if qv(sym) > 0 and qv(sym) >= MIN_QUOTE_VOLUME_USDT]
     return [(sym, float(qv(sym))) for sym in ranked[:top_n]]
 
 
@@ -2425,6 +2441,13 @@ def _v27_setup(fam: str, bias: str, s: Dict, symbol: str, exchange_id: str, df: 
         _rej("data_short")
         return None
     direction = s["direction"]
+    # v35.9: 검증한 거래는 신호 봉 종가에 들어간 것 — 그 손절·목표1을 이미 넘었으면(늦게 본 경우) 검증 밖이라 추천 안 함
+    c_sig = float(df["close"].iloc[-1])
+    sl_c, tp_c = v27_levels(fam, direction, c_sig, s["ref"], s.get("box_h"), a)
+    problem = _signal_time_problem(direction, price, sl_c, tp_c)
+    if problem:
+        _rej(problem)
+        return None
     sl, tp1 = v27_levels(fam, direction, price, s["ref"], s.get("box_h"), a)
     problem = _signal_time_problem(direction, price, sl, tp1)
     if problem:
@@ -2557,7 +2580,7 @@ def closed_daily(exchange_id: str, symbol: str) -> Optional[pd.DataFrame]:
     if d is not None and len(d) and not (pd.to_datetime(d["ts"]).dt.hour == 0).all():
         print(f"[warn] {symbol} 일봉이 UTC 00시 기준이 아니라 빗각 계산에서 제외")
         d = None
-    if utc_now() - today >= pd.Timedelta(minutes=5):    # 마감 직후 몇 분은 거래소 반영 전일 수 있어 저장하지 않음
+    if d is not None and utc_now() - today >= pd.Timedelta(minutes=5):    # 마감 직후·받기 실패는 저장 안 함(v35.9: 실패를 하루 종일 저장해 신호가 꺼졌음)
         _DAILY_CACHE[key] = (today, d)
     return d
 
@@ -2578,6 +2601,15 @@ def btc_phase_on(exchange_id: str, day) -> Optional[int]:
         v = lab.get(pd.Timestamp(day))
         return None if v is None else int(v)
     return None
+
+
+def _rs_at(df_: pd.DataFrame, i: int, btc_df: pd.DataFrame, alt_df: Optional[pd.DataFrame]):
+    """v35.9: 신호 봉(i) 시각까지 자른 코인·BTC·알트로 상대강도 (예전엔 BTC를 안 잘라 최대 5봉 어긋남)."""
+    t_ = df_["ts"].iloc[i]
+    cut = lambda d: d[d["ts"] <= t_] if d is not None and "ts" in d else d
+    rs = relative_strength_vs_btc(df_.iloc[:i + 1], cut(btc_df))
+    rs_alt = relative_strength_vs_btc(df_.iloc[:i + 1], cut(alt_df)) if alt_df is not None else None
+    return rs, rs_alt
 
 
 def build_diag_setup(symbol: str, exchange_id: str, df: pd.DataFrame, btc_df: pd.DataFrame, price: float,
@@ -2613,8 +2645,7 @@ def build_diag_setup(symbol: str, exchange_id: str, df: pd.DataFrame, btc_df: pd
     if price <= sl or price >= tp1:
         _rej("invalid_price" if price <= sl else "target_reached")
         return None
-    rs = relative_strength_vs_btc(df_.iloc[:i + 1], btc_df)
-    rs_alt = relative_strength_vs_btc(df_.iloc[:i + 1], alt_df) if alt_df is not None else None
+    rs, rs_alt = _rs_at(df_, i, btc_df, alt_df)
     note = (f"상승 빗각 지지(일봉): 저점 {pd.Timestamp(sig['A_ts']):%y-%m-%d} {fmt_range(sig['A_px'])} → "
             f"큰 양봉 고가 {pd.Timestamp(sig['B_ts']):%y-%m-%d} {fmt_range(sig['B_px'])} 각도를 "
             f"{pd.Timestamp(sig['pivot_ts']):%y-%m-%d} 꼭짓점에 복사한 선 {fmt_range(sig['line'])}에 닿고 위에서 마감 · "
@@ -2687,8 +2718,7 @@ def build_wick_setup(symbol: str, exchange_id: str, df: pd.DataFrame, btc_df: pd
     if price <= sl or price >= tp1:
         _rej("invalid_price" if price <= sl else "target_reached")
         return None
-    rs = relative_strength_vs_btc(df_.iloc[:i + 1], btc_df)
-    rs_alt = relative_strength_vs_btc(df_.iloc[:i + 1], alt_df) if alt_df is not None else None
+    rs, rs_alt = _rs_at(df_, i, btc_df, alt_df)
     note = (f"일봉 아래꼬리 2연속(어제 {fmt_range(sig['wick1'])} · 오늘 {fmt_range(sig['wick2'])}, 기준 0.5 일봉 ATR = "
             f"{fmt_range(WICK_ATR * sig['atr_d'])}) · 두 봉 최저가 {fmt_range(sig['low2'])} · BTC 200일선 위 · "
             f"EMA20 {fmt_range(sig['ema20'])} 위 마감 · 손절 = 진입가 − 2 일봉 ATR")
@@ -3004,7 +3034,7 @@ def _perp_ranked_universe(perps: set, pvol: Dict[str, float]) -> List[tuple]:
 
     out, seen = [], set()
     for p, pv in sorted(pvol.items(), key=lambda kv: -kv[1]):
-        if p not in perps or pv < MIN_QUOTE_VOLUME_USDT or _is_rwa_perp(p):
+        if p not in perps or pv <= 0 or pv < MIN_QUOTE_VOLUME_USDT or _is_rwa_perp(p):
             continue
         base_p = p.split("/")[0]
         sym, m = f"{base_p}/{QUOTE}", 1               # 기본: 선물 이름 그대로(현물 없으면 선물 캔들)
@@ -3034,6 +3064,11 @@ def _perp_ranked_universe(perps: set, pvol: Dict[str, float]) -> List[tuple]:
     return out
 
 
+def _floor_label() -> str:
+    """진단 표시용: 거래대금 하한 문구 (v35.10: 하한 없음이면 '거래대금 있음')"""
+    return f"거래대금 {MIN_QUOTE_VOLUME_USDT / 1e4:,.0f}만$ 이상" if MIN_QUOTE_VOLUME_USDT > 0 else "거래대금 있음"
+
+
 def perp_match(symbol: str, perps: set):
     """현물 심볼에 맞는 Bitget 선물 심볼과 가격 배수. 예) PEPE/USDT → 1000PEPE/USDT:USDT, 1000배.
     (선물은 가격이 너무 작은 코인을 1000배 단위로 표기해서, 그대로 찾으면 '선물 없음'으로 빠졌음)"""
@@ -3059,8 +3094,8 @@ def build_universe(top_n: Optional[int] = None, perps: Optional[set] = None, ran
             _VOL_DIAG.clear()
             out = dict(kept[:top_n])
             UNIVERSE_DIAG.update({"순위 기준": "Bitget 선물 거래대금(PC·폰 공통)", "분석 차트": "Bitget 선물",
-                                  "Bitget 선물": f"{len(perps)}개({PERPS_SOURCE}) · 거래대금 300만$ 이상 "
-                                                 f"{sum(1 for v in pvol.values() if v >= MIN_QUOTE_VOLUME_USDT)}",
+                                  "Bitget 선물": f"{len(perps)}개({PERPS_SOURCE}) · {_floor_label()} "
+                                                 f"{sum(1 for v in pvol.values() if v > 0 and v >= MIN_QUOTE_VOLUME_USDT)}",
                                   "배수 표기(1000PEPE 등)": sum(1 for i in out.values() if i["mult"] > 1),
                                   "스캔 대상": len(out)})
             return out
@@ -3123,7 +3158,7 @@ def _build_universe_spot(top_n: int, perps: Optional[set], perp_src: bool) -> Di
                 continue
             if info["vol"] <= 0 and pvol:   # 현물 거래대금을 안 준 거래소 → 선물 거래대금으로 대신, 기준 미달이면 제외
                 pv = pvol.get(p, 0.0)
-                if pv < MIN_QUOTE_VOLUME_USDT:
+                if pv <= 0 or pv < MIN_QUOTE_VOLUME_USDT:
                     n_thin += 1
                     continue
                 info["vol"] = pv
@@ -3153,7 +3188,7 @@ def _build_universe_spot(top_n: int, perps: Optional[set], perp_src: bool) -> Di
             by_src[src] = by_src.get(src, 0) + 1
         UNIVERSE_DIAG.update({"순위 기준": basis,
                               "Bitget 선물": f"{len(perps)}개({PERPS_SOURCE})"
-                                             + (f" · 거래대금 300만$ 이상 {sum(1 for v in pvol.values() if v >= MIN_QUOTE_VOLUME_USDT)}"
+                                             + (f" · {_floor_label()} {sum(1 for v in pvol.values() if v > 0 and v >= MIN_QUOTE_VOLUME_USDT)}"
                                                 if pvol else (" · 거래대금 조회 실패" if need_pvol else "")),
                               "Bitget 선물 없음": dropped, "배수 표기로 매칭(1000PEPE 등)": mult_n,
                               "선물 없음 출처": "·".join(f"{k} {v}" for k, v in by_src.items()) or "-",
@@ -3556,12 +3591,19 @@ def needs_full_rescan(last_scan_utc: Optional[pd.Timestamp], timeframe: Optional
     return last_scan_utc < start and (utc_now() - start).total_seconds() >= grace_sec
 
 
-def apply_breakout_entry(x: CoinSetup) -> None:
+def apply_breakout_entry(x: CoinSetup) -> Optional[str]:
     """박스 돌파 신호를 '봉 마감 직후 현재가(시장가) 진입'으로 바꿈 (기본). 리테스트 지정가는 검증에서 불리했음:
     되돌아와서 체결되는 돌파일수록 실패하는 돌파일 가능성이 높고, 강한 돌파는 되돌아오지 않음."""
     if BREAKOUT_ENTRY != "immediate" or not x.bias.startswith("wait_breakout"):
         return
     long_side = x.bias in LONG_BIASES
+    sc_ = getattr(x, "signal_close", None)
+    if sc_ and x.level is not None and x.box_h is not None and x.atr:
+        # v35.9: 검증한 거래(신호 봉 종가 진입)의 손절·목표1을 지금 가격이 이미 넘었으면 추천 안 함
+        sl_c, tp_c = v27_levels("돌파", "long" if long_side else "short", float(sc_), x.level, x.box_h, x.atr)
+        prob = _signal_time_problem("long" if long_side else "short", float(x.current_price), sl_c, tp_c)
+        if prob:
+            return prob
     x.entry_price = x.current_price
     if x.level is not None and x.box_h is not None and x.atr:
         e_, edge, a_ = x.entry_price, x.level, x.atr
@@ -3572,10 +3614,11 @@ def apply_breakout_entry(x: CoinSetup) -> None:
         x.sl, x.tp1 = v27_levels("돌파", "long" if long_side else "short", e_, edge, x.box_h, a_)
     risk = (x.entry_price - x.sl) if long_side else (x.sl - x.entry_price)
     if risk <= 0:
-        return
+        return None
     x.rr_ratio = ((x.tp1 - x.entry_price) if long_side else (x.entry_price - x.tp1)) / risk
     x.is_chase, x.live_status = False, "ready"
     x.entry_note = x.entry_note.replace(" 후 리테스트", "").rstrip() + " · 봉 마감 직후 시장가 즉시 진입"
+    return None
 
 
 def screen_market(market_regime: RegimeType, progress_cb=None,
@@ -3702,6 +3745,8 @@ def screen_market(market_regime: RegimeType, progress_cb=None,
                     print(f"[skip] {symbol}: 스프레드 {spread:.2f}% — 슬리피지 위험으로 제외")
                     continue
 
+                if not setup.signal_ts:   # v35.9: 신호 봉 종가(검증한 진입가) — 늦게 봤을 때 검증 손절을 넘었는지 확인용
+                    setup.signal_close = float(df["close"].iloc[-1])
                 setup.signal_ts = setup.signal_ts or str(df["ts"].iloc[-1])   # v31: 일봉 신호는 그 일봉 마감 봉
                 # v35: 예전 '현재 펀딩 과열이면 제외' 대신, 최근 3일 펀딩 평균이 내 방향으로 쏠렸으면 위험 ½(아래 위험 배수 단계)
                 if FUNDING_CROWD:
@@ -3734,7 +3779,10 @@ def screen_market(market_regime: RegimeType, progress_cb=None,
         _CUR_SYM["sym"] = x.symbol
         if SETUP_FAMILY.get(x.bias) in ("신고점 돌파", "추적선 전환", "돌파 후 되돌림", "위치 다이버전스", "추세 눌림목", "빗각 지지", "아래꼬리 연속") or \
                 x.rr_ratio >= (1.3 if (x.poc_confluence or x.sweep_confluence) else 1.5):
-            apply_breakout_entry(x)
+            prob_ = apply_breakout_entry(x)
+            if prob_:
+                _rej(prob_)
+                continue
             cap_ = x.rr_cap if x.rr_cap is not None else x.rr_ratio
             if x.bias.startswith("wait_breakout") and cap_ >= BOX_RR_MAX:
                 _rej("rr_too_far")
@@ -3804,6 +3852,15 @@ ACTIVE_TRACK = ("대기", "보유")
 # 클라우드 영구 저장 (GitHub Gist): Streamlit Cloud는 재시작하면 파일이 지워져서 실전 추적·연구실 설정이 초기화됨
 # → 비공개 Gist에 저장했다가 시작할 때 불러옴. 토큰·Gist ID는 Streamlit Secrets에만 둠(코드·GitHub에 올리지 않기)
 # ==========================================================================
+def _cloud_err(e) -> str:
+    """v35.9: 화면에 보이는 오류 문구에서 Gist ID를 가림(토큰은 원래 문구에 안 들어감)."""
+    msg = str(e)
+    g = CLOUD.get("gist") if isinstance(globals().get("CLOUD"), dict) else None
+    if g:
+        msg = msg.replace(str(g), "***")
+    return msg[:150]
+
+
 CLOUD = {"token": None, "gist": None, "enabled": False, "last_sync": None, "last_error": None, "config_error": None,
          "hashes": {}, "remote_hashes": {}, "last_try": 0.0, "restored": None}
 _TRACK_RANK = {"대기": 0, "chase": 0, "보유": 1, "종료": 2, "미체결": 2, "확인 불가": 2}
@@ -3866,6 +3923,27 @@ def _sha(text: str) -> str:
     return hashlib.sha1(text.encode("utf-8")).hexdigest()
 
 
+def _merge_csv_rows(local_txt: str, remote_txt: str) -> str:
+    """v35.9: 매매 결과 기록·시장 기록(CSV) 합치기 — 두 기기 줄을 모두 남김(같은 줄은 하나). 예전엔 마지막에 올린 쪽만 남아
+    손실 한도(서킷브레이커)가 다른 기기 손실을 못 셌음."""
+    frames = []
+    for t_ in (remote_txt, local_txt):
+        try:
+            if t_ and t_.strip():
+                frames.append(pd.read_csv(io.StringIO(t_)))
+        except Exception:
+            pass
+    if not frames:
+        return local_txt or remote_txt
+    m = pd.concat(frames, ignore_index=True)
+    m = m.drop_duplicates(subset=[c for c in m.columns], keep="first")
+    for c in ("ts", "timestamp"):
+        if c in m.columns:
+            m = m.sort_values(c, kind="stable")
+            break
+    return m.to_csv(index=False)
+
+
 def _merge_tracks(local_txt: str, remote_txt: str) -> str:
     """두 곳(예: PC 앱·클라우드 앱)의 실전 추적 기록 합치기: 같은 신호는 더 진행된 상태(종료 > 보유 > 대기)를 남김."""
     def _load(t):
@@ -3881,8 +3959,11 @@ def _merge_tracks(local_txt: str, remote_txt: str) -> str:
             continue
         cur = merged.get(k)
         rt, rc = _TRACK_RANK.get(t.get("status"), 0), (_TRACK_RANK.get(cur.get("status"), 0) if cur else -1)
-        # 더 진행된 상태가 이김. 같은 단계면 더 최근에 확인한 기록(v29.6 'checked')이 이김 — 없으면 예전처럼 나중 것
-        if cur is None or rt > rc or (rt == rc and str(t.get("checked", "")) >= str(cur.get("checked", ""))):
+        # 더 진행된 상태가 이김. 같은 단계면 더 최근 봉까지 계산한 기록(v35.9 live.last_ts) → 더 최근에 확인한 기록 순
+        # (예전엔 확인 시각만 봐서, 오래된 캔들로 방금 계산한 기기가 새 캔들로 계산한 기록을 덮었음)
+        tk = (str((t.get("live") or {}).get("last_ts", "")), str(t.get("checked", "")))
+        ck = (str((cur.get("live") or {}).get("last_ts", "")), str(cur.get("checked", ""))) if cur else ("", "")
+        if cur is None or rt > rc or (rt == rc and tk >= ck):
             merged[k] = t
     return json.dumps(sorted(merged.values(), key=lambda t: str(t.get("created", ""))), ensure_ascii=False)
 
@@ -3910,6 +3991,8 @@ def cloud_restore() -> str:
                 text = _merge_port_log(local, remote)
             elif path == LT_LOG_FILE and local.strip():
                 text = _merge_lt_log(local, remote)
+            elif path in (TRADE_LOG_FILE, HISTORY_FILE) and local.strip():
+                text = _merge_csv_rows(local, remote)
             elif local.strip():
                 CLOUD["hashes"][path] = None          # 이 컴퓨터 파일 유지 → 다음 저장 때 올림
                 continue
@@ -3922,7 +4005,8 @@ def cloud_restore() -> str:
         CLOUD["restored"], CLOUD["last_error"] = utc_now(), None
         return f"불러옴 {n}개"
     except Exception as e:
-        CLOUD["last_error"] = str(e)[:150]
+        CLOUD["last_error"] = _cloud_err(e)
+        CLOUD["restore_fail_at"] = time.time()   # v35.9: 실패하면 매 화면마다 다시 시도하지 않고 5분 쉼
         return "error"
     finally:
         if locked:
@@ -3943,7 +4027,8 @@ def cloud_pull(min_interval: float = 120.0) -> str:
         n = 0
         for path, fn in ((TRACK_FILE, _merge_tracks), (PORT_LOG_FILE, _merge_port_log), (LT_LOG_FILE, _merge_lt_log),
                          (SKIP_TRACK_FILE, _merge_tracks), (SHADOW_TRACK_FILE, _merge_tracks),
-                         (OLD_EXIT_TRACK_FILE, _merge_tracks), (MACRO_TRACK_FILE, _merge_tracks)):
+                         (OLD_EXIT_TRACK_FILE, _merge_tracks), (MACRO_TRACK_FILE, _merge_tracks),
+                         (TRADE_LOG_FILE, _merge_csv_rows), (HISTORY_FILE, _merge_csv_rows)):
             name = os.path.basename(path)
             remote = files.get(name, "")
             if not remote.strip() or CLOUD["remote_hashes"].get(name) == _sha(remote):
@@ -3959,7 +4044,7 @@ def cloud_pull(min_interval: float = 120.0) -> str:
         CLOUD["last_pulled"] = utc_now()
         return f"받음 {n}개"
     except Exception as e:
-        CLOUD["last_error"] = str(e)[:150]
+        CLOUD["last_error"] = _cloud_err(e)
         return "error"
 
 
@@ -4021,7 +4106,8 @@ def cloud_sync(force: bool = False, min_interval: float = 60.0) -> str:
     try:
         merge_fns = {TRACK_FILE: _merge_tracks, PORT_LOG_FILE: _merge_port_log, LT_LOG_FILE: _merge_lt_log,
                      SKIP_TRACK_FILE: _merge_tracks, SHADOW_TRACK_FILE: _merge_tracks,
-                     OLD_EXIT_TRACK_FILE: _merge_tracks, MACRO_TRACK_FILE: _merge_tracks}
+                     OLD_EXIT_TRACK_FILE: _merge_tracks, MACRO_TRACK_FILE: _merge_tracks,
+                     TRADE_LOG_FILE: _merge_csv_rows, HISTORY_FILE: _merge_csv_rows}
         if any(p in changed for p in merge_fns):
             gfiles = _gist_files()
             for path, fn in merge_fns.items():
@@ -4045,7 +4131,7 @@ def cloud_sync(force: bool = False, min_interval: float = 60.0) -> str:
         CLOUD["last_sync"], CLOUD["last_error"] = utc_now(), None
         return f"저장 {len(changed)}개"
     except Exception as e:
-        CLOUD["last_error"] = str(e)[:150]
+        CLOUD["last_error"] = _cloud_err(e)
         return "error"
 
 
@@ -4082,10 +4168,20 @@ def _save_tracks(tracks: List[Dict], path: str = TRACK_FILE) -> None:
             cur = open(path, encoding="utf-8").read() if os.path.exists(path) else ""
             text = _merge_tracks(mine, cur) if cur.strip() else mine
             merged = json.loads(text)
+            if len(merged) > 3000:   # v35.9: 예전엔 최근 600개만 남겨 오래된 기록이 지워졌음 → 진행 중은 모두 + 최근 3000개
+                act_ = [t for t in merged[:-3000] if t.get("status") in ACTIVE_TRACK]
+                merged = act_ + merged[-3000:]
             with open(path, "w", encoding="utf-8") as f:
-                json.dump(merged[-600:], f, ensure_ascii=False, default=str)
+                json.dump(merged, f, ensure_ascii=False, default=str)
     except Exception as e:
         print(f"[warn] 추적 기록 저장 실패: {e}")
+
+
+def _event_now_safe() -> bool:
+    try:
+        return bool(active_event())
+    except Exception:
+        return False
 
 
 def track_new_setups(setups: List[CoinSetup], tracks: List[Dict], per_family: bool = False) -> int:
@@ -4095,7 +4191,18 @@ def track_new_setups(setups: List[CoinSetup], tracks: List[Dict], per_family: bo
     # v32.5: 방향과 상관없이 코인당 한 포지션 (5년 검증·계좌 모의와 같은 규칙). 예전엔 같은 방향만 막아서
     # 롱 진행 중에 같은 코인 숏 추천이 나오면 둘 다 기록됐음(양방향 동시 보유)
     slot = (lambda sym, fam: (sym, fam)) if per_family else (lambda sym, fam: sym)
-    active = {slot(t["symbol"], t.get("family")) for t in tracks if t["status"] in ACTIVE_TRACK}
+    # v35.9: 자동 중지(진입 대상 아님) 기록은 실제 추천의 자리를 막지 않음
+    active_all = {slot(t["symbol"], t.get("family")) for t in tracks if t["status"] in ACTIVE_TRACK}
+    active = {slot(t["symbol"], t.get("family")) for t in tracks if t["status"] in ACTIVE_TRACK and not t.get("paused")}
+    # v35.9: 앞 거래가 끝나기 전에 나온 신호는 넣지 않음(검증 규칙: 코인당 한 포지션) — 끝난 기록의 (신호 봉, 청산 봉)
+    spans: Dict = {}
+    for t in tracks:
+        if t.get("status") == "종료" and t.get("exit_ts"):
+            try:
+                spans.setdefault(slot(t["symbol"], t.get("family")), []).append(
+                    (pd.Timestamp(t["signal_ts"]), pd.Timestamp(t["exit_ts"]), bool(t.get("paused"))))
+            except Exception:
+                pass
     added = 0
     for x in sorted(setups, key=lambda z: str(z.signal_ts)) if per_family else setups:
         if not x.signal_ts:
@@ -4103,8 +4210,15 @@ def track_new_setups(setups: List[CoinSetup], tracks: List[Dict], per_family: bo
         direction = "long" if x.bias in LONG_BIASES else "short"
         key = f"{x.symbol}|{x.bias}|{x.signal_ts}"
         sl_ = slot(x.symbol, SETUP_FAMILY.get(x.bias, x.bias))
-        if key in keys or sl_ in active:
+        is_p = getattr(x, "health", "") == "paused"
+        if key in keys or sl_ in (active_all if is_p else active):
             continue
+        try:
+            ts_x = pd.Timestamp(x.signal_ts)
+            if any(a_ < ts_x < b_ for a_, b_, p_ in spans.get(sl_, []) if is_p or not p_):
+                continue
+        except Exception:
+            pass
         tracks.append({"key": key, "symbol": x.symbol, "exchange": x.exchange, "bias": x.bias,
                        "family": SETUP_FAMILY.get(x.bias, x.bias), "direction": direction,
                        "signal_ts": x.signal_ts, "entry": x.entry_price, "sl": x.sl, "tp1": x.tp1,
@@ -4117,8 +4231,12 @@ def track_new_setups(setups: List[CoinSetup], tracks: List[Dict], per_family: bo
                        "risk_mult": float(getattr(x, "risk_mult", 1.0) or 1.0),
                        # v35: 펀딩 쏠림 기록 (실전에서 쏠림 거래 성적을 따로 보기 위함)
                        "funding_f3": (None if getattr(x, "funding_f3", None) is None else float(x.funding_f3)),
-                       "funding_crowd": bool(getattr(x, "funding_crowd", False))})
-        active.add(sl_)
+                       "funding_crowd": bool(getattr(x, "funding_crowd", False)),
+                       # v35.9: 자동 중지 신호(진입 대상 아님) 표시 · 기록 당시 이벤트 위험 ½ 여부(관리표 수량 계산용)
+                       "paused": is_p, "event_half": bool(_event_now_safe())})
+        active_all.add(sl_)
+        if not is_p:
+            active.add(sl_)
         added += 1
     return added
 
@@ -4132,6 +4250,13 @@ def update_tracks(tracks: List[Dict], loaded: Dict[str, tuple]) -> None:
         try:
             got = loaded.get(t["symbol"])
             df = got[1] if got and got[0] == "bitget" else None
+            if df is not None and len(df) and pd.Timestamp(df["ts"].iloc[-1]) < current_candle_start() - pd.Timedelta(TIMEFRAME):
+                # v35.9: 스캔 캔들이 오래됐으면(손실 한도로 스캔을 건너뛴 날·다른 기기) 새로 받음 — 예전엔 멈춘 캔들로
+                # '확인 시각'만 새로 찍어 손절·추적이 갱신되지 않았음
+                fresh = drop_unclosed(fetch_ohlcv("bitget", t["symbol"]))
+                if fresh is not None and len(fresh):
+                    df = fresh
+                    loaded[t["symbol"]] = ("bitget", fresh)
             if df is None and ANALYZE_ON_PERP:
                 # v29.6: 추천 당시 거래소(OKX·Binance 현물)와 상관없이 Bitget 선물로 계산 → PC·폰 결과가 같음
                 # (폰 서버는 Binance가 막혀 예전 기록을 계산 못 하고 '보유'에 멈춰 있었음)
@@ -4155,9 +4280,14 @@ def update_tracks(tracks: List[Dict], loaded: Dict[str, tuple]) -> None:
                     t.update(status="확인 불가", reason="신호 봉을 차트에서 찾을 수 없음", checked=str(utc_now()))
                 continue
             idx = int(hit[0])
+            atr_ = t.get("atr")
+            if not atr_:   # v35.9: ATR 없는 예전 기록은 그 봉 ATR로(예전엔 계산 오류로 '보유'에 영원히 멈춤)
+                atr_ = float(_atr_array(df["high"].to_numpy(float), df["low"].to_numpy(float), df["close"].to_numpy(float))[idx])
             sig = {idx: {"direction": t["direction"], "bias": t["bias"], "entry": t["entry"], "sl": t["sl"],
-                         "tp1": t["tp1"], "atr": t["atr"], "is_chase": t["is_chase"], "market": t["market"],
-                         "tags": t.get("tags", []), "frac": t.get("frac"), "trail": t.get("trail"), "hold": t.get("hold")}}
+                         "tp1": t["tp1"], "atr": atr_, "is_chase": t["is_chase"], "market": t["market"],
+                         "tags": t.get("tags", []), "frac": t.get("frac"), "trail": t.get("trail"), "hold": t.get("hold"),
+                         # v35.9: 시장가 추천은 카드의 진입가(그때 가격)로 계산 — 손절·목표1이 그 가격 기준이라 R이 맞음
+                         "live_entry": t["entry"] if t.get("market") else None}}
             st_: Dict = {}
             tr = simulate_exits(df.iloc[:], sig, "partial_trail", entry_mode="retest", open_state=st_)
             t["checked"] = str(utc_now())
@@ -4166,10 +4296,9 @@ def update_tracks(tracks: List[Dict], loaded: Dict[str, tuple]) -> None:
                 t.update(status="종료", R=round(x["R"], 3), gross_R=round(x["gross_R"], 3), reason=x["reason"],
                          exit_ts=str(df["ts"].iloc[x["exit_idx"]]))
                 try:  # v32.7 불타기(목표1 0.5배) 결과: 목표1에 닿았으면 추가분 R ≈ 0.5 × (본 거래 R − 목표1까지 R), 처음 위험 기준
-                    long_t = t["direction"] == "long"; ex_ = int(x["exit_idx"])
-                    seg_ = (df["high"] if long_t else df["low"]).to_numpy(float)[idx + 1:ex_ + 1]
                     tp1_R = abs(float(t["tp1"]) - float(t["entry"])) / abs(float(t["entry"]) - float(t["sl"]))
-                    hit_ = bool(len(seg_) and (((seg_ >= float(t["tp1"])) if long_t else (seg_ <= float(t["tp1"]))).any()))
+                    # v35.9: 실제로 목표1 단계에 들어간 거래만(예전엔 손절과 목표1에 같은 봉에 닿은 손절도 불타기 손실로 셈)
+                    hit_ = x.get("tp1_idx") is not None
                     t.update(pyr_hit=hit_, pyr_R=round(PYRAMID_SIZE * (x["R"] - tp1_R), 3) if hit_ else 0.0)
                 except Exception:
                     pass
@@ -4551,6 +4680,7 @@ def family_health(tracks: List[Dict], ref: Optional[Dict] = None) -> Dict[str, D
 def run_analysis(risk_cfg: Optional[RiskConfig] = None, progress_cb=None) -> Dict:
     """전체 파이프라인: 시장 데이터 수집 → (임시 국면) → 코인 스캔 → 시장 참여도까지 넣어 국면 최종 확정.
     (웹 화면(app.py)이 사용. main()은 같은 내용을 콘솔에 출력하는 버전)"""
+    _t_start = utc_now()   # v35.9: '분석 기준 시각' = 시작 시각 (봉 마감을 걸쳐 끝난 스캔이 4시간 동안 새로 안 도는 문제)
     if risk_cfg is None:
         risk_cfg = RiskConfig(account_balance=1000, risk_per_trade_pct=1.0, max_concurrent_setups=10)
     inputs = collect_market_inputs()
@@ -4618,7 +4748,7 @@ def run_analysis(risk_cfg: Optional[RiskConfig] = None, progress_cb=None) -> Dic
     except Exception as e:
         print(f"[warn] 흔들림 순위 계산 실패: {e}")
     # v30.2: 같은 코인·방향 기록이 진행 중이면 새 추천은 추적에 안 들어감(코인당 한 포지션) → 카드에 알려줌
-    act_ = {(t["symbol"], t["direction"]): t for t in tracks if t["status"] in ACTIVE_TRACK}
+    act_ = {(t["symbol"], t["direction"]): t for t in tracks if t["status"] in ACTIVE_TRACK and not t.get("paused")}
     for x in all_setups:
         prev = act_.get((x.symbol, "long" if x.bias in LONG_BIASES else "short"))
         x.already_tracked = (f"{prev['family']} · 신호 봉 마감 "
@@ -4666,7 +4796,19 @@ def run_analysis(risk_cfg: Optional[RiskConfig] = None, progress_cb=None) -> Dic
     all_setups = [x for x in all_setups if not x.vol_skip]
     active = [x for x in all_setups if x.health != "paused"]
     paused = [x for x in all_setups if x.health == "paused"]
-    setups = cap_correlated_exposure(active, risk_cfg) if active else []
+    # v35.9: 같은 코인에 신호가 둘 이상이면 하나만(검증 규칙: 코인당 한 포지션) — 위험 배수(켈리 등)·손익비 높은 쪽.
+    # 예전엔 둘 다 카드로 보여 둘 다 들어갈 수 있었고, 추적은 하나만 됐음
+    best_: Dict = {}
+    for x in active:
+        b_ = best_.get(x.symbol)
+        if b_ is None or (x.risk_mult, x.rr_ratio) > (b_.risk_mult, b_.rr_ratio):
+            best_[x.symbol] = x
+    dup_ids = {id(x) for x in active if best_[x.symbol] is not x}
+    active = [x for x in active if id(x) not in dup_ids]
+    # v35.9: 이미 그 코인을 보유 중이라 '건너뛰기'로 안내할 신호는 동시 추천 개수 칸을 쓰지 않음
+    held_ = [x for x in active if x.already_tracked or x.opposite_tracked]
+    free_ = [x for x in active if not (x.already_tracked or x.opposite_tracked)]
+    setups = (cap_correlated_exposure(free_, risk_cfg) if free_ else []) + held_
     # v29.5: 코인별 최종 결과 + 비교용 지문 (PC·폰에서 결과가 다를 때 어디서 갈렸는지 바로 보이게)
     cs = stats.get("coin_status") or {}
     fin_ids = {id(x) for x in setups}
@@ -4681,6 +4823,8 @@ def run_analysis(risk_cfg: Optional[RiskConfig] = None, progress_cb=None) -> Dic
             tag = f"✅ 추천 ({fam})"
         elif id(x) in skip_ids:
             tag = f"흔들림 상위 1/3이라 건너뜀 ({fam} · 순위 {x.vol_rank:.0%})"
+        elif id(x) in dup_ids:
+            tag = f"같은 코인의 다른 신호와 겹쳐 하나만 남김 ({fam})"
         elif id(x) not in kept_ids:
             tag = f"거시 흐름과 반대라 제외 ({fam})"
         elif x.health == "paused":
@@ -4797,7 +4941,7 @@ def run_analysis(risk_cfg: Optional[RiskConfig] = None, progress_cb=None) -> Dic
                              **({fam: (f"위험 {FIXED_FAMILY_RISK[fam]:g}배 × 켈리 {w:g}" if fam in FIXED_FAMILY_RISK else f"켈리 {w:g}배")
                                  for fam, w in FAMILY_KELLY.items()} if FAMILY_KELLY_ON else {})},
             "macro_filter": macro_info,
-            "risk_cfg": risk_cfg, "asof": pd.Timestamp.now(), "asof_utc": utc_now(),
+            "risk_cfg": risk_cfg, "asof": pd.Timestamp.now(), "asof_utc": _t_start, "finished_utc": utc_now(),
             "timeframe": TIMEFRAME, "filter_stats": stats}
 
 
@@ -5074,7 +5218,8 @@ def simulate_exits(df: pd.DataFrame, signals: Dict[int, Dict], exit_mode: str = 
         trades.append({"R": float(total_r), "gross_R": float(gross), "atr_pct": t.get("atr_pct"),
                        "entry_idx": t["entry_idx"], "exit_idx": i, "direction": t["direction"],
                        "bias": t["bias"], "reason": reason, "tags": list(t.get("tags", [])),
-                       "rs": t.get("rs"), "rs_alt": t.get("rs_alt"), "entry_type": t["entry_type"]})
+                       "rs": t.get("rs"), "rs_alt": t.get("rs_alt"), "entry_type": t["entry_type"],
+                       "tp1_idx": t.get("tp1_idx")})
 
     def _open(sig: Dict, i: int, price: float, entry_type: str) -> Optional[Dict]:
         long_side = sig["direction"] == "long"
@@ -5098,8 +5243,10 @@ def simulate_exits(df: pd.DataFrame, signals: Dict[int, Dict], exit_mode: str = 
                 if hit_sl:
                     _done(_R(t["sl"], hold, 1.0, "stop"), i, "손절", _G(t["sl"], 1.0)); t = None
                 elif hit_tp and (exit_mode == "fixed" or frac_ >= 1.0):
+                    t["tp1_idx"] = i
                     _done(_R(t["tp1"], hold, 1.0, "tp"), i, "목표1", _G(t["tp1"], 1.0)); t = None
                 elif hit_tp:
+                    t["tp1_idx"] = i
                     t["realized"] = _R(t["tp1"], hold, frac_, "tp") if frac_ > 0 else 0.0
                     t["realized_g"] = _G(t["tp1"], frac_) if frac_ > 0 else 0.0
                     t["stage"], t["stop"] = 1, t["entry"]
@@ -5144,7 +5291,7 @@ def simulate_exits(df: pd.DataFrame, signals: Dict[int, Dict], exit_mode: str = 
         if not sig:
             continue
         if sig.get("market") or entry_mode == "immediate":
-            t = _open(sig, i, closes[i], "시장가")
+            t = _open(sig, i, float(sig["live_entry"]) if sig.get("live_entry") else closes[i], "시장가")
         elif sig["is_chase"]:
             pending = {**sig, "expiry_idx": i + pending_expiry_bars}
         else:
