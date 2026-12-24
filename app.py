@@ -69,7 +69,7 @@ try:
     _WIDE = {"width": "stretch"} if tuple(int(x) for x in st.__version__.split(".")[:2]) >= (1, 50) else {"use_container_width": True}
 except Exception:
     _WIDE = {"use_container_width": True}
-APP_VERSION = "2026-12-24 v35.12"    # 엔진(crypto_market_regime.APP_VERSION)과 항상 같은 값으로 올릴 것
+APP_VERSION = "2026-12-24 v35.13"    # 엔진(crypto_market_regime.APP_VERSION)과 항상 같은 값으로 올릴 것
 st.title("▲")
 _engine_ver = getattr(cmr, "APP_VERSION", None)
 st.caption(f"Bitget 선물용 · 스윙 신호 · 참고용(자동 주문 아님) · 버전 {APP_VERSION}")
@@ -123,8 +123,11 @@ if "pending_tsm" in st.session_state:
     st.session_state["tsm_on"] = st.session_state.pop("pending_tsm")
 
 # ---------------------------------------------------------------- 설정
+if cmr.migrate_risk_default():               # v35.13: 저장된 예전 기본 1% → 0.5% (한 번만)
+    st.session_state["risk_pct"] = cmr.DEFAULT_RISK_PCT
+    st.session_state["risk_moved"] = True
 _saved = cmr.load_app_settings()             # v35.11: 잔고·위험 %를 파일(+Gist)에 저장 — 예전엔 새로 접속할 때마다 300 USDT로 돌아갔음
-for _k, _d in (("balance", 300.0), ("risk_pct", 1.0), ("max_total", 12.0), ("max_n", 12)):
+for _k, _d in (("balance", 300.0), ("risk_pct", cmr.DEFAULT_RISK_PCT), ("max_total", 12.0), ("max_n", 12)):
     if _k not in st.session_state:
         st.session_state[_k] = _saved.get(_k, _d)
 
@@ -136,14 +139,21 @@ def _save_settings() -> None:
 if "balance" not in _saved:
     st.warning(f"⚠️ 계좌 잔고가 아직 저장되지 않아 **{st.session_state['balance']:,.0f} USDT**로 수량을 계산해요. "
                "실제 잔고와 다르면 위험도 그만큼 달라져요. '⚙️ 설정'에서 실제 잔고를 넣어 주세요(한 번 넣으면 저장돼요).")
+if st.session_state.get("risk_moved"):
+    st.info("거래당 위험을 1%에서 **0.5%로** 낮췄어요. 새 추천부터 수량이 절반이 되고, 이미 들고 있는 포지션의 수량 표시는 그대로예요. "
+            "'⚙️ 설정'에서 바꿀 수 있어요.")
 with st.expander("⚙️ 설정"):
     c1, c2 = st.columns(2)
     if "balance" not in _saved and st.button("지금 값이 실제 잔고예요 (저장)"):
         _save_settings()
         st.rerun()
     balance = c1.number_input("계좌 잔고 (USDT)", min_value=10.0, step=10.0, key="balance", on_change=_save_settings)
-    risk_pct = c2.number_input("트레이드당 리스크 (%)", min_value=0.1, max_value=3.0, step=0.1,
+    risk_pct = c2.number_input("트레이드당 리스크 (%)", min_value=0.1, max_value=3.0, step=0.05, format="%.2f",
                                key="risk_pct", on_change=_save_settings, help="손절가에 닿았을 때 잃는 금액이 계좌의 몇 %인지")
+    _rp, _ry = cmr.risk_outlook(risk_pct)
+    st.markdown(f"거래당 위험 **{risk_pct:g}%** → 3년 안에 40% 넘는 낙폭을 겪을 확률 **약 {_rp:.0%}** · 연수익 중앙값 {_ry:+.0%}")
+    st.caption("참고: 0.5% → 약 4%(오차 범위 1–26%) · 0.75% → 약 22% · 1% → 약 53%(32–87%). 상장폐지 코인까지 넣은 과거 계산(수동 시각)이고, "
+               "규칙을 만든 코인이 섞여 있어 실제 수익은 더 낮을 수 있어요. 보유 중 평가손실은 빠져 있어 낙폭은 더 클 수 있어요.")
     c3, c4 = st.columns(2)
     max_total = c3.number_input("총 리스크 상한 (%)", min_value=1.0, max_value=20.0, step=0.5,
                                 key="max_total", on_change=_save_settings,
@@ -680,6 +690,11 @@ macro_hours = regime.snapshot.get("macro_span_hours", 0.0)
 # v35.4: 거시는 한 줄 요약(추천 규칙·흐름·BTC 보유·출렁임·이벤트)만 보이고, 나머지는 '자세히'에 모음
 _ev_top = cmr.active_event()
 st.markdown(L.macro_strip_html(res, regime, cmr.event_text(_ev_top) if _ev_top else ""), unsafe_allow_html=True)
+_rk = cmr.risk_outlook(risk_pct)[0]
+if _rk >= 0.10:
+    st.warning(f"거래당 위험 {risk_pct:g}% — 3년 안에 계좌가 40% 넘게 줄어들 확률이 약 {_rk:.0%}예요. 0.5%면 약 4%예요.")
+else:
+    st.caption(f"⚖️ 거래당 위험 {risk_pct:g}% · 3년 안에 40% 넘는 낙폭 확률 약 {_rk:.0%} (과거 계산)")
 with st.expander("🧭 거시 자세히 보기"):
     _t1, _t2, _t3, _t4 = st.tabs(["방향·규칙", "흐름 차트", "세부 근거", "⛏ 온체인 바닥선"])
     with _t1:
@@ -834,10 +849,10 @@ def recommendations() -> None:
     if store.get("live_at") is not None:
         st.caption(f"💹 가격 갱신 {kst(store['live_at'])} · {live_sec}초마다 자동")
     if slots == 0:
-        st.warning(f"총 리스크 상한 {max_total:g}%에 도달했어요 (보유 {int(open_pos)}개 × {risk_pct:g}%). "
+        st.warning(f"보유 상한에 도달했어요 (보유 {int(open_pos)}개 · 최대 {cmr.MAX_POSITIONS}개, 총 리스크 {max_total:g}%). "
                    "새 진입은 기존 포지션이 정리된 뒤에 검토하세요.")
     else:
-        st.caption(f"🎯 새로 잡을 수 있는 포지션 {slots}개 (총 리스크 상한 {max_total:g}%, 보유 {int(open_pos)}개)")
+        st.caption(f"🎯 새로 잡을 수 있는 포지션 {slots}개 (최대 {cmr.MAX_POSITIONS}개 · 총 리스크 상한 {max_total:g}%, 보유 {int(open_pos)}개)")
 
     if not alive:
         rare = " 돌파 신호는 원래 드물어서 비어 있는 날이 많아요. 아래 '돌파 임박 관찰'에서 곧 신호가 날 수 있는 코인을 확인하세요." \

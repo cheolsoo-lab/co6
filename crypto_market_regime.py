@@ -43,7 +43,7 @@ except ImportError:
 # 0. 설정
 # --------------------------------------------------------------------------
 
-APP_VERSION = "2026-12-24 v35.12"          # 화면·검증 결과에 표시 — 새 파일이 반영됐는지 확인용
+APP_VERSION = "2026-12-24 v35.13"          # 화면·검증 결과에 표시 — 새 파일이 반영됐는지 확인용
 EXCHANGES = ["bitget", "okx", "binance"]          # 앞쪽일수록 우선 사용(Bitget = 실제 거래 거래소). 일부 거래소는 서버 지역에 따라 차단될 수 있음
 QUOTE = "USDT"
 TOP_N_BY_VOLUME = 100                             # 스캔 코인 수 = 합산 거래량 순위 상위 N개 (2년 검증: 1~100위 모든 구간 플러스)
@@ -299,11 +299,28 @@ RegimeType = Literal["uptrend", "downtrend", "sideways"]
 class RiskConfig:
     """계좌 단위 리스크 관리 설정. '얼마나 걸지'는 신호와 완전히 분리해서 관리해야 합니다."""
     account_balance: float          # 계좌 총 잔고 (USDT 기준)
-    risk_per_trade_pct: float = 1.0  # 트레이드 1건당 허용 손실 (계좌 대비 %). 권장 0.5~2%
+    risk_per_trade_pct: float = 0.5  # 트레이드 1건당 허용 손실 (계좌 대비 %). v35.13: 1 → 0.5 (nd 재검증)
     max_correlated_exposure_pct: float = 3.0  # BTC 방향에 동조된 포지션들의 합산 리스크 상한(%)
     max_concurrent_setups: int = 12  # 같은 방향(롱 또는 숏) 동시 보유 최대 개수
     max_total_risk_pct: float = 12.0  # 동시에 들고 있는 모든 포지션의 손절 시 합산 손실 상한(계좌 대비 %)
     open_positions: int = 0          # 지금 거래소에서 이미 보유 중인 포지션 수(직접 입력 — 프로그램은 계좌를 모름)
+
+
+# v35.13(2026-12-24 사용자 결정): 기본 위험 0.5%. 동시 보유 12개는 검증 조건이라 위험을 낮춰도 그대로 둠
+#   (예전엔 '총 12% ÷ 거래당 %'로만 세서, 0.5%면 24개까지 허용됐음)
+MAX_POSITIONS = 12
+DEFAULT_RISK_PCT = 0.5
+# nd(2026-12-24): 그때 거래대금 상위 100개 전부(상장폐지 포함)·앱 전체 규칙·수동 시각, 2021-12~2026-11을 30일 묶음으로 섞은 3년 경로 2,000개
+#   (거래당 위험 %, 3년 안 낙폭 40% 초과 확률, 연수익 중앙값)
+RISK_CURVE = ((0.1, .000, .035), (0.25, .000, .087), (0.4, .011, .137), (0.5, .036, .169), (0.6, .091, .200), (0.75, .218, .244),
+              (0.9, .393, .286), (1.0, .533, .311), (1.25, .793, .367), (1.5, .920, .415), (2.0, .996, .477), (2.5, 1.0, .495),
+              (3.0, 1.0, .465))
+
+
+def risk_outlook(pct: float) -> Tuple[float, float]:
+    """거래당 위험 % → (3년 안에 40% 넘는 낙폭을 겪을 확률, 연수익 중앙값). 표 사이는 직선으로 이음."""
+    x, d, y = zip(*RISK_CURVE)
+    return float(np.interp(pct, x, d)), float(np.interp(pct, x, y))
 
 
 def available_slots(risk_cfg: "RiskConfig") -> int:
@@ -312,7 +329,7 @@ def available_slots(risk_cfg: "RiskConfig") -> int:
     한 번에 같이 손절될 수 있으므로 '합계'로 묶어 제한합니다."""
     r = max(risk_cfg.risk_per_trade_pct, 1e-9)
     left = risk_cfg.max_total_risk_pct - risk_cfg.open_positions * r
-    return max(0, int(np.floor(left / r + 1e-9)))
+    return max(0, min(int(np.floor(left / r + 1e-9)), MAX_POSITIONS - int(risk_cfg.open_positions)))
 
 
 def vol_tier_label(rank: int) -> str:
@@ -1680,7 +1697,7 @@ def funding_3d(exchange_id: str, symbol: str, at: Optional[pd.Timestamp] = None)
         return None
 
 
-# v35.12: 개미 쏠림 온도계 — 표시·기록만, 위험·추천에는 안 씀 (rg·hc 2026-12-24: 4칸은 통과, 확인 시험 6개 중 3개 탈락)
+# v35.12: 개미 쏠림 온도계 — 표시·기록만, 위험·추천에는 안 씀 (rg·hc 2026-12-24: 4칸은 통과, 확인 시험 6개 중 4개 탈락, nd에서 새 코인도 탈락)
 CROWD_COINS = ("BTC", "ETH", "NEAR", "ZEC", "SOL", "STRK", "XRP", "SUI", "BNB", "ENA", "S", "UNI", "MAGIC", "WLD", "W", "CFX", "AVAX",
                "DOGE", "ONDO", "TAO", "FIL", "PUMP", "ADA", "APT", "FET", "MUBARAK", "TRX", "LUMIA", "CKB", "1000PEPE")
 CROWD_BITGET = ("BTC", "ETH", "ZEC", "SOL", "STRK", "XRP", "WLD", "ONDO")   # Bitget이 비율을 주는 코인(2026-12-24 확인)
@@ -4087,12 +4104,51 @@ def load_app_settings() -> Dict:
         return {}
 
 
+def _raw_settings() -> Dict:
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            v = json.load(f)
+        return v if isinstance(v, dict) else {}
+    except Exception:
+        return {}
+
+
+def migrate_risk_default() -> bool:
+    """v35.13: 예전 기본값 1%가 저장돼 있으면 0.5%로 한 번만 바꿈. 직접 고른 다른 값과, 바꾼 뒤 다시 고른 1%는 그대로 둠."""
+    raw = _raw_settings()
+    if "risk_pct" not in raw or raw.get("risk_v"):
+        return False
+    try:
+        old = abs(float(raw["risk_pct"]) - 1.0) < 1e-9
+    except Exception:
+        return False
+    return save_app_settings({"risk_pct": DEFAULT_RISK_PCT} if old else {}) and old
+
+
+def risk_at(created: str, now_pct: float) -> float:
+    """그 추천이 나온 때 쓰던 거래당 위험 % — 위험을 바꿔도 이미 들고 있는 포지션의 표시 수량은 그대로 두려고."""
+    try:
+        t = pd.Timestamp(created).timestamp()
+        v = [float(p) for ts, p in _raw_settings().get("risk_hist", []) if float(ts) <= t]
+        return v[-1] if v else float(now_pct)
+    except Exception:
+        return float(now_pct)
+
+
 def save_app_settings(values: Dict) -> bool:
     """화면에서 값을 바꿨을 때만 저장."""
     try:
         with _FILE_LOCK:
+            raw = _raw_settings()
+            new = {**load_app_settings(), **values}
+            hist = [h for h in raw.get("risk_hist", []) if isinstance(h, list) and len(h) == 2]
+            if "risk_pct" in new:
+                if not hist:                       # 기록이 없던 때는 그때까지 저장돼 있던 값(없으면 예전 기본 1%)
+                    hist = [[0.0, float(raw.get("risk_pct", 1.0))]]
+                if abs(hist[-1][1] - float(new["risk_pct"])) > 1e-9:
+                    hist.append([time.time(), float(new["risk_pct"])])
             with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-                json.dump({**load_app_settings(), **values, "ts": time.time()}, f, ensure_ascii=False)
+                json.dump({**new, "risk_hist": hist[-50:], "risk_v": 2, "ts": time.time()}, f, ensure_ascii=False)
         return True
     except Exception as e:
         print(f"[warn] 화면 설정 저장 실패: {e}")

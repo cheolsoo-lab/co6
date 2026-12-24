@@ -882,7 +882,7 @@ def card_html(setup, sizing: Dict, risk_pct: float, over_limit: bool = False) ->
     if sizing.get("notional") and 0 < sizing["notional"] < mn_:
         need_ = mn_ / sizing["notional"] * risk_pct
         tip_ = ("시험 운용 신호라 건너뛰고 결과만 지켜보는 걸 권해요(앱이 추천 결과를 자동으로 기록해요)"
-                if getattr(setup, "trial", False) else "건너뛸지, 최소 금액으로 넣고 더 큰 위험을 감수할지 정하세요")
+                if getattr(setup, "trial", False) else "수량을 억지로 늘리지 말고 건너뛰는 걸 권해요")
         warn += (f'<div class="over">🪙 주문 금액 ${fmt_money(sizing["notional"])}가 Bitget 최소 주문(약 ${fmt_money(mn_)})보다 작아요 — '
                  f'최소 금액으로 넣으면 손절 시 손실이 계좌의 약 {need_:.2f}%(계산한 위험 {risk_pct:g}%)가 돼요. {tip_}</div>')
     if getattr(setup, "health", "") == "caution":
@@ -1249,6 +1249,7 @@ def manage_table(tracks: list, balance: float, risk_pct: float, live: Optional[D
       손절선·목표1을 넘었는지 실시간으로 알려줌(기록 자체는 4시간봉 마감 때 확정).
     - 청산·미체결: CLOSED_SHOW_H시간 동안 남겨 '무엇을 정리할지' 보여줌.
     가격은 선물 표기(1000PEPE 등 ×배수), 수량은 지금 설정(계좌·위험%) 기준 추정."""
+    from crypto_market_regime import risk_at     # v35.13: 수량 = 지금 잔고 × 들어갈 때의 위험 %
     live = live or {}
     rows, need, urg = [], [], []
     for t in tracks:
@@ -1262,7 +1263,8 @@ def manage_table(tracks: list, balance: float, risk_pct: float, live: Optional[D
         except Exception:
             rk = 0.0
         ev_m = _event_mult() if t.get("event_half") else 1.0   # v35.9: 카드처럼 이벤트 위험 ½ 반영
-        q = (balance * risk_pct / 100 * float(t.get("risk_mult") or 1.0) * ev_m / rk / m) if rk > 0 and balance else None
+        rp_ = risk_at(str(t.get("created") or ""), risk_pct)   # v35.13: 들어갈 때의 위험 %로 (설정을 바꿔도 보유 수량 표시는 그대로)
+        q = (balance * rp_ / 100 * float(t.get("risk_mult") or 1.0) * ev_m / rk / m) if rk > 0 and balance else None
         qh = None if q is None else q * PYRAMID_SIZE
         pyr_ok = _pyr_family(t)   # v35.9: 불타기는 박스 돌파·되돌림·눌림목만(카드 규칙과 같게)
         row = {"코인": f"{coin} {'롱' if long_ else '숏'}", "수량": _qfmt(q), "_long": long_, "_rn": None, "_closed": False}
