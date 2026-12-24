@@ -260,8 +260,12 @@ def exec_rules(setup) -> list:
         out.append(f"지정가 유효: {cancel:%m-%d %H}시까지 — 그때까지 안 닿으면 주문 취소")
         out.append(f"보유 기한: 체결 후 최대 {hold_days}일 — 그때까지 목표1·손절 모두 안 닿으면 정리")
     else:
-        out.append(f"보유 기한: 지금 진입하면 {now_kst + pd.Timedelta(days=hold_days):%m-%d}까지 — "
-                   f"목표1·손절 모두 안 닿으면 그날 정리")
+        try:   # v35.9: 엔진(추적·관리표)과 같은 기한 = 신호 봉 마감 + 최대 보유 봉
+            end_ = pd.Timestamp(sig) + bar * (1 + hold_bars) + pd.Timedelta(hours=9)
+            out.append(f"보유 기한: {end_:%m-%d %H}시까지 — 목표1·손절 모두 안 닿으면 그때 정리")
+        except Exception:
+            out.append(f"보유 기한: 지금 진입하면 {now_kst + pd.Timedelta(days=hold_days):%m-%d}까지 — "
+                       f"목표1·손절 모두 안 닿으면 그날 정리")
     if setup.tp1 is not None and setup.tp1 <= 0:   # v34: 손절폭이 아주 큰 숏은 목표1이 0 아래(도달 불가) → 손절·보유 기한으로만 정리
         out.append("목표1이 0 아래라 도달할 수 없어요 — 손절 주문만 걸고, 보유 기한이 되면 정리(과거 검증도 같은 방식)")
     elif getattr(setup, "atr", 0) and setup.tp1:
@@ -297,6 +301,9 @@ PYRAMID_SIZE = 0.5     # v32.7: 목표1에 닿으면 처음 수량의 0.5배 추
 
 def pyramid_line(setup) -> Optional[str]:
     """불타기 안내(v32.7): 목표1에 처음 닿을 때 처음 수량의 0.5배 추가 — 추가분도 같은 추적 손절로 함께 정리."""
+    from crypto_market_regime import PYRAMID_ON  # 지연 임포트
+    if not PYRAMID_ON:   # v35.11: 불타기 권고 끔
+        return None
     e_, sl_, tp_ = getattr(setup, "entry_price", None), getattr(setup, "sl", None), getattr(setup, "tp1", None)
     if not e_ or not sl_ or not tp_ or e_ == sl_ or tp_ <= 0:
         return None
@@ -427,11 +434,16 @@ def watch_line(w: Dict) -> str:
             f'남은 거리 {w["dist_atr"]:.1f} ATR{vol_txt} · 박스 {html.escape(w.get("touches", ""))}</span>{hot}</div>')
 
 
+def _pm(setup) -> int:
+    return int(getattr(setup, "perp_mult", 1) or 1)
+
+
 def paused_line(setup) -> str:
-    """자동 중지된 신호 한 줄 (참고용)."""
+    """자동 중지된 신호 한 줄 (참고용). v35.9: 가격은 선물 표기(1000PEPE 등 ×배수)."""
     side, side_kr, sub = side_info(setup.bias)
+    m = _pm(setup)
     return (f'<div class="dead"><b>{html.escape(setup.symbol)}</b> {side_kr} · {html.escape(sub)} '
-            f'<span class="k">(진입 {fmt_price(setup.entry_price)} · 손절 {fmt_price(setup.sl)})</span></div>')
+            f'<span class="k">(진입 {fmt_price(setup.entry_price * m)} · 손절 {fmt_price(setup.sl * m)})</span></div>')
 
 
 def skip_line(setup) -> str:
@@ -441,7 +453,7 @@ def skip_line(setup) -> str:
     why = (f"흔들림 {vp * 100:.1f}% (문턱 {vl * 100:.1f}%) · 스캔 코인 중 상위 {max(1, round((1 - vr) * 100)):.0f}%"
            if vr is not None and vp is not None and vl is not None else "흔들림 상위 1/3")
     return (f'<div class="dead"><b>{html.escape(setup.symbol)}</b> {side_kr} · {html.escape(sub)} '
-            f'<span class="k">({why} · 진입 {fmt_price(setup.entry_price)} · 손절 {fmt_price(setup.sl)})</span></div>')
+            f'<span class="k">({why} · 진입 {fmt_price(setup.entry_price * _pm(setup))} · 손절 {fmt_price(setup.sl * _pm(setup))})</span></div>')
 
 
 def shadow_line(setup) -> str:
@@ -449,13 +461,13 @@ def shadow_line(setup) -> str:
     import pandas as pd
     side, side_kr, sub = side_info(setup.bias)
     try:
-        when = (pd.Timestamp(setup.signal_ts) + pd.Timedelta("4h") + pd.Timedelta(hours=9)).strftime("%m-%d %H:%M")
+        when = (pd.Timestamp(setup.signal_ts) + _bar_td() + pd.Timedelta(hours=9)).strftime("%m-%d %H:%M")
     except Exception:
         when = "-"
     note = html.escape(str(setup.entry_note).split(" · 👻")[0])
     return (f'<div class="dead"><b>{html.escape(setup.symbol)}</b> {side_kr} · {html.escape(sub)} '
-            f'<span class="k">(신호 봉 마감 {when} · 진입 {fmt_price(setup.entry_price)} · 손절 {fmt_price(setup.sl)} · '
-            f'목표1 {fmt_price(setup.tp1)} 뒤 추적)<br>{note}</span></div>')
+            f'<span class="k">(신호 봉 마감 {when} · 진입 {fmt_price(setup.entry_price * _pm(setup))} · 손절 {fmt_price(setup.sl * _pm(setup))} · '
+            f'목표1 {fmt_price(setup.tp1 * _pm(setup))} 뒤 추적)<br>{note}</span></div>')
 
 
 PORT_ICON = {"신규 진입": "🟢", "비중 조정": "🔄", "정리": "🔴", "유지": "⚪"}
@@ -530,7 +542,21 @@ def dead_line(setup) -> str:
     side, side_kr, _ = side_info(setup.bias)
     icon, label = STATUS_INFO.get(setup.live_status, ("", setup.live_status))
     return (f'<div class="dead"><b>{html.escape(setup.symbol)}</b> {side_kr} · {icon} {html.escape(label)} '
-            f'<span class="k">(현재가 {fmt_price(setup.current_price)})</span></div>')
+            f'<span class="k">(현재가 {fmt_price(setup.current_price * _pm(setup))})</span></div>')
+
+
+def _bar_td() -> "pd.Timedelta":
+    """v35.9: 봉 길이(4시간봉 고정이던 계산을 앱 설정 봉에 맞춤)."""
+    import pandas as pd  # 지연 임포트
+    try:
+        from crypto_market_regime import TIMEFRAME
+        return pd.Timedelta(TIMEFRAME)
+    except Exception:
+        return pd.Timedelta(hours=4)
+
+
+def _bar_h() -> float:
+    return _bar_td() / pd.Timedelta(hours=1)
 
 
 def _hold_text(bars: int) -> str:
@@ -635,7 +661,7 @@ def held_row(t: Dict) -> Dict:
             "R": None if rn is None else round(float(rn), 2),
             "지금 손절선": p(lv.get("sl") if stage == 0 else lv.get("stop_next")) + ("" if stage == 0 else " (추적)"),
             "목표1": "도달 불가" if no_tp else ("도달 ✅" if stage > 0 else p(lv.get("tp1"))),
-            "불타기": pyr_s, "남은 기간": f"{left * 4 / 24:.1f}일"}
+            "불타기": pyr_s, "남은 기간": f"{left * _bar_h() / 24:.1f}일"}
 
 
 def held_table(tracks: list, balance: float, risk_pct: float):
@@ -658,9 +684,9 @@ def held_table(tracks: list, balance: float, risk_pct: float):
         tp1 = float(lv["tp1"]) if lv.get("tp1") is not None else None
         pyr = lv.get("pyramid") or {}
         left = max(0, int(lv.get("hmax", 0)) - int(lv.get("held", 0)))
-        end_kst = now_kst + pd.Timedelta(hours=4 * left)
+        end_kst = now_kst + _bar_td() * left
         try:
-            end_kst = pd.Timestamp(lv["last_ts"]) + pd.Timedelta(hours=4 * (left + 1) + 9)
+            end_kst = pd.Timestamp(lv["last_ts"]) + _bar_td() * (left + 1) + pd.Timedelta(hours=9)
         except Exception:
             pass
         rk = abs(float(t.get("entry") or ent) - float(t.get("sl") or lv["sl"]))
@@ -689,7 +715,7 @@ def held_table(tracks: list, balance: float, risk_pct: float):
             "🛑 손절 주문": sl_s, "🎯 목표1": tp_s, "➕ 불타기": py_s,
             "진입 → 지금": f"{p(ent)} → {p(last)}",
             "수량": "-" if q is None else f"{q:.4f}",
-            "⏱ 기한": f"{end_kst:%m-%d %H}시 ({left * 4 / 24:.1f}일)",
+            "⏱ 기한": f"{end_kst:%m-%d %H}시 ({left * _bar_h() / 24:.1f}일)",
             "_long": long_, "_rn": rn})
     order = sorted(range(len(rows)), key=lambda i: (not need[i], i))
     return pd.DataFrame([rows[i] for i in order]), [need[i] for i in order]
@@ -778,7 +804,7 @@ def card_html(setup, sizing: Dict, risk_pct: float, over_limit: bool = False) ->
     foot = (f"수량 <b>{sizing['size'] / mf_:.4f}</b>{'(선물 표기)' if mf_ > 1 else ''} · 명목 ${fmt_money(sizing['notional'])} · "
             f"손절 시 손실 ${fmt_money(sizing['risk_amount'])} (계좌의 {risk_pct:g}%)<br>"
             f"레버리지 상한 가이드 <b>{lev}배 이하</b> (격리마진)")
-    plan = (f'<details class="more"><summary>📖 청산·실행 규칙 자세히</summary><div class="plan">🧭 청산: {e(exit_plan_text(setup))}'
+    plan = (f'<details class="more"><summary>📖 청산·실행 규칙 자세히</summary><div class="plan">🧭 청산: {e(exit_plan_text(setup, mf_))}'
             + "".join(f"<br>📅 {e(x)}" for x in exec_rules(setup)) + "</div></details>")
     mm_ = int(getattr(setup, "perp_mult", 1) or 1)
     chips_ = [f"현재가 {fmt_price(setup.current_price * mm_)}"]
@@ -828,6 +854,9 @@ def card_html(setup, sizing: Dict, risk_pct: float, over_limit: bool = False) ->
         warn += (f'<div class="over">💸 펀딩 쏠림 — 최근 3일 펀딩이 연 {f3_ * 100:+.0f}%로 {side_} 쪽에 몰려 있어요. '
                  '5년 검증에서 이렇게 쏠린 방향으로 들어간 거래는 성적이 크게 낮아(2021~23 −0.37R, 2024~ +0.05R · 쏠리지 않았을 때 '
                  '+0.47R · +0.42R) 리스크를 절반으로 계산했어요</div>')
+    if getattr(setup, "low_vol_half", False):   # v35.12
+        warn += (f'<div class="over">💧 거래대금 적음 — 24시간 {(getattr(setup, "vol24h", 0) or 0) / 1e6:.1f}백만$ (기준 3백만$ 미만). '
+                 '급등락과 체결 오차가 커서 리스크를 절반으로 계산했어요</div>')
     if getattr(setup, "chop_half", False):
         warn += (f'<div class="over">🌊 시장 출렁임 지수 {getattr(setup, "chop_value", 0) or 0:.1f} (기준 52 초과) — 시장 전체가 방향 없이 출렁이는 구간이에요. '
                  '5년 검증에서 이런 때 박스 돌파·되돌림 성적이 크게 떨어져 리스크를 절반으로 계산했어요</div>')
@@ -898,6 +927,7 @@ def card_html(setup, sizing: Dict, risk_pct: float, over_limit: bool = False) ->
     if getattr(setup, "sunday_half", False): soft.append("½ 일요일")
     if getattr(setup, "chop_half", False): soft.append("½ 출렁임")
     if getattr(setup, "funding_half", False): soft.append("½ 펀딩 쏠림")
+    if getattr(setup, "low_vol_half", False): soft.append("½ 거래대금 적음")
     if sizing.get("capped"): soft.append("💧 유동성 상한")
     kwc_ = getattr(setup, "kelly_w", 1.0) or 1.0
     if kwc_ != 1.0: soft.append(f"⚖️ 켈리 ×{kwc_:g}")
@@ -913,7 +943,7 @@ def card_html(setup, sizing: Dict, risk_pct: float, over_limit: bool = False) ->
             f'{order_steps_html(setup, sizing, lev)}'
             f'<div class="sub">{e(sub)} · {e(stats)} · 현재가 {fmt_price(setup.current_price * mm_)} · 손익비 {setup.rr_ratio:.2f}</div>'
             f'<div class="tags2">{tags}</div>'
-            f'<div class="plan">🧭 청산: {e(exit_plan_text(setup))}' + "".join(f"<br>📅 {e(x)}" for x in exec_rules(setup)) + "</div>"
+            f'<div class="plan">🧭 청산: {e(exit_plan_text(setup, mm_))}' + "".join(f"<br>📅 {e(x)}" for x in exec_rules(setup)) + "</div>"
             f'<div class="foot">{foot}</div>{warn}</details>')
     return (f'<div class="cc {side}">'
             f'<div class="cc-head"><span class="pill {side}">{e(side_kr)}</span>'
@@ -1174,7 +1204,7 @@ def track_closed_at(t: dict) -> Optional[pd.Timestamp]:
     """청산이 확정된 시각(UTC): 종료 = 청산 봉 마감, 미체결 = 판정 시각."""
     if t.get("status") == "종료" and t.get("exit_ts"):
         ts = _naive(t["exit_ts"])
-        return None if ts is None else ts + pd.Timedelta(hours=4)
+        return None if ts is None else ts + _bar_td()
     if t.get("status") == "미체결" and t.get("checked"):
         return _naive(t["checked"])
     return None
@@ -1186,6 +1216,8 @@ def manage_pick(tracks: list, hours: float = CLOSED_SHOW_H) -> list:
     out = []
     for t in tracks:
         s = t.get("status")
+        if t.get("paused"):   # v35.9: 자동 중지 신호(진입 대상 아님)는 내 포지션이 아니라 관리표에서 뺌
+            continue
         if s in ("보유", "대기"):
             out.append(t)
         elif s in ("종료", "미체결"):
@@ -1193,6 +1225,22 @@ def manage_pick(tracks: list, hours: float = CLOSED_SHOW_H) -> list:
             if ca is not None and now - ca <= pd.Timedelta(hours=hours):
                 out.append(t)
     return out
+
+
+def _event_mult() -> float:
+    try:
+        from crypto_market_regime import EVENT_RISK_MULT
+        return float(EVENT_RISK_MULT)
+    except Exception:
+        return 0.5
+
+
+def _pyr_family(t: dict) -> bool:
+    try:
+        from crypto_market_regime import CHOP_FAMILIES, PYRAMID_ON
+        return PYRAMID_ON and t.get("family") in CHOP_FAMILIES
+    except Exception:
+        return False
 
 
 def manage_table(tracks: list, balance: float, risk_pct: float, live: Optional[Dict] = None):
@@ -1213,8 +1261,10 @@ def manage_table(tracks: list, balance: float, risk_pct: float, live: Optional[D
             rk = abs(float(t.get("entry")) - float(t.get("sl")))
         except Exception:
             rk = 0.0
-        q = (balance * risk_pct / 100 * float(t.get("risk_mult") or 1.0) / rk / m) if rk > 0 and balance else None
+        ev_m = _event_mult() if t.get("event_half") else 1.0   # v35.9: 카드처럼 이벤트 위험 ½ 반영
+        q = (balance * risk_pct / 100 * float(t.get("risk_mult") or 1.0) * ev_m / rk / m) if rk > 0 and balance else None
         qh = None if q is None else q * PYRAMID_SIZE
+        pyr_ok = _pyr_family(t)   # v35.9: 불타기는 박스 돌파·되돌림·눌림목만(카드 규칙과 같게)
         row = {"코인": f"{coin} {'롱' if long_ else '숏'}", "수량": _qfmt(q), "_long": long_, "_rn": None, "_closed": False}
         s = t.get("status")
         if s in ("종료", "미체결"):
@@ -1227,10 +1277,16 @@ def manage_table(tracks: list, balance: float, risk_pct: float, live: Optional[D
             else:
                 R = float(t.get("R") or 0.0); ex = p(track_exit_price(t))
                 fr_ = t.get("frac")
-                if (fr_ is None or float(fr_) > 0) and why not in ("손절", "체결봉 손절"):
-                    ex = "평균 " + ex      # 예전 규칙(목표1 일부 익절) 기록은 두 번 나눠 나간 평균 가격
+                if fr_ is None:
+                    try:
+                        from crypto_market_regime import PARTIAL_TP_FRACTION as fr_
+                    except Exception:
+                        fr_ = 0.5
+                fr_ = float(fr_)
+                if 0 < fr_ < 1 and why in ("추적손절", "기간만료") and t.get("pyr_hit"):
+                    ex = "평균 " + ex      # v35.9: 목표1에서 일부 익절한 뒤 나머지가 나간 경우만 두 가격의 평균
                 if why in ("손절", "체결봉 손절"):
-                    act, lng = "🛑 손절 → 주문 정리", f"🛑 손절됨({ex}) → 남은 주문(불타기 역지정가 등) 취소"
+                    act, lng = "🛑 손절 → 주문 정리", f"🛑 손절됨({ex}) → 남은 주문 취소"
                 elif why == "추적손절":
                     act, lng = (("✅ 익절 → 주문 정리", f"✅ 추적 익절({ex}) → 남은 주문 취소") if R > 0
                                 else ("🛑 추적 손절 → 주문 정리", f"🛑 추적 손절({ex}) → 남은 주문 취소"))
@@ -1240,16 +1296,24 @@ def manage_table(tracks: list, balance: float, risk_pct: float, live: Optional[D
                     act, lng = "✅ 익절 → 주문 정리", f"✅ 목표1 익절({ex}) → 남은 주문 취소"
                 else:
                     act, lng = "종료 → 주문 정리", f"종료({why}) → 남은 주문 취소"
-                if t.get("pyr_hit"):
+                if t.get("pyr_hit") and pyr_ok:
                     act += "(불타기분 포함)"; lng += " · 불타기분도 함께"
             row.update({"👉 할 일": act, "_act": lng, "손익": "-" if R is None else f"{R:+.2f}R", "진입가": p(t.get("entry")),
                         "🛑 손절가": f"청산 {ex}", "🎯 목표1": "✅ 도달" if t.get("pyr_hit") else "-",
-                        "➕ 불타기": "함께 정리" if t.get("pyr_hit") else "-", "⏱ 기한·청산": f"청산 {ck}",
+                        "➕ 불타기": "함께 정리" if t.get("pyr_hit") and pyr_ok else "-", "⏱ 기한·청산": f"청산 {ck}",
                         "_rn": R, "_closed": True})
             rows.append(row); need.append(True); urg.append(u)
             continue
         if s == "대기":
-            row.update({"👉 할 일": "⏳ 지정가 대기", "_act": f"⏳ 지정가 {p(t.get('entry'))} 대기 · 체결되면 손절 {p(t.get('sl'))}", "손익": "-",
+            if t.get("market"):   # v35.9: 시장가 추천은 아직 계산 전일 뿐 — 지정가 대기가 아님
+                a_, l_ = "🆕 시장가 진입 대상", f"🆕 시장가 진입 대상 · 손절 {p(t.get('sl'))} · 목표1 {p(t.get('tp1'))} (다음 갱신 때 보유로 계산)"
+            else:
+                try:
+                    cx = (pd.Timestamp(t["signal_ts"]) + _bar_td() * 16 + pd.Timedelta(hours=9)).strftime("%m-%d %H시")
+                except Exception:
+                    cx = "-"
+                a_, l_ = "⏳ 지정가 대기", f"⏳ 지정가 {p(t.get('entry'))} 대기 · 체결되면 손절 {p(t.get('sl'))} · {cx}까지 안 닿으면 취소"
+            row.update({"👉 할 일": a_, "_act": l_, "손익": "-",
                         "진입가": p(t.get("entry")), "🛑 손절가": p(t.get("sl")), "🎯 목표1": p(t.get("tp1")),
                         "➕ 불타기": "-", "⏱ 기한·청산": "-"})
             rows.append(row); need.append(False); urg.append(False)
@@ -1277,27 +1341,34 @@ def manage_table(tracks: list, balance: float, risk_pct: float, live: Optional[D
         pyr = lv.get("pyramid") or {}
         left = max(0, int(lv.get("hmax", 0)) - int(lv.get("held", 0)))
         try:
-            end_kst = pd.Timestamp(lv["last_ts"]) + pd.Timedelta(hours=4 * (left + 1) + 9)
+            end_kst = pd.Timestamp(lv["last_ts"]) + _bar_td() * (left + 1) + pd.Timedelta(hours=9)
         except Exception:
             end_kst = pd.Timestamp.now(tz="UTC").tz_localize(None) + pd.Timedelta(hours=9 + 4 * left)
-        hit_stop = bool(px) and (now_p - stop_now) * sg <= 0
+        # v35.9: 지금 진행 중인 봉에 적용되는 손절은 stop_next(엔진과 같음). 예전엔 직전 봉 손절(stop_now)과 비교해,
+        # 가격이 두 선 사이에 있으면 '손절 옮기기'(현재가보다 위의 손절)만 안내하고 급한 표시가 없었음
+        hit_stop = bool(px) and (now_p - stop_next) * sg <= 0
         hit_tp = bool(px) and stage == 0 and not no_tp and tp1 is not None and (now_p - tp1) * sg >= 0
         qs = _qfmt(qh)
         u = False
-        if hit_stop:
-            act, lng, u = "🛑 손절선 넘음", f"🛑 손절선 {p(stop_now)} 넘음(실시간) → 거래소 손절 체결 확인", True
+        if hit_stop and stage >= 1:
+            act, lng, u = "🛑 추적 손절선 넘음", f"🛑 추적 손절선 {p(stop_next)} 넘음(실시간) → 지금 시장가 정리", True
+        elif hit_stop:
+            act, lng, u = "🛑 손절선 넘음", f"🛑 손절선 {p(stop_next)} 넘음(실시간) → 거래소 손절 체결 확인", True
         elif left <= 1:
             act, lng, u = "⏰ 이번 봉 정리", "⏰ 이번 봉 마감에 시장가 정리(보유 기한)", True
+        elif hit_tp and pyr_ok:
+            act, lng, u = ("🔔 목표1 도달", f"🔔 목표1 도달 → 불타기 역지정가 체결 확인(안 걸었으면 지금 {qs}개) · "
+                                        f"손절은 본전 {p(ent)}로, 이 봉 마감 뒤 표의 추적 손절로", True)
         elif hit_tp:
-            act, lng = "🔔 불타기 진입", f"🔔 목표1 도달 → 불타기 {qs}개 진입 · 전체 손절 {p(add_stop)}로 옮기기"
-        elif pyr.get("now"):
-            act, lng = "➕ 불타기 진입", f"➕ 목표1 방금 도달 → 불타기 {qs}개 진입 · 전체 손절 {p(stop_next)}"
+            act, lng, u = "🔔 목표1 도달", f"🔔 목표1 도달 → 손절을 본전 {p(ent)}로, 이 봉 마감 뒤 표의 추적 손절로", True
+        elif pyr.get("now") and pyr_ok:
+            act, lng = "➕ 불타기 확인", f"➕ 목표1 방금 도달 → 불타기 {qs}개 체결 확인(안 걸었으면 목표1 근처일 때만) · 전체 손절 {p(stop_next)}"
         elif stage >= 1 and abs(stop_next - stop_now) > 1e-12 * max(1.0, abs(stop_now)):
             act, lng = "🛑 손절 옮기기", f"🛑 손절 {p(stop_now)} → {p(stop_next)}로 옮기기"
         elif left <= 6:
             act, lng = "⏰ 기한 임박", f"⏰ 기한 임박 — {end_kst:%m-%d %H}시에 정리"
         elif tp1 and not no_tp and stage == 0 and abs(tp1 - now_p) / now_p < 0.01:
-            act, lng = "🎯 목표1 임박", f"🎯 목표1 임박 — 불타기 역지정가 {qs}개 확인"
+            act, lng = "🎯 목표1 임박", (f"🎯 목표1 임박 — 불타기 역지정가 {qs}개 확인" if pyr_ok else "🎯 목표1 임박 — 손절 주문 유지")
         else:
             act, lng = "그대로", "그대로 — 손절 주문만 유지"
         if no_tp:
@@ -1305,23 +1376,25 @@ def manage_table(tracks: list, balance: float, risk_pct: float, live: Optional[D
         elif stage > 0:
             fk = ""
             if pyr.get("first_ts"):
-                fk = " " + (pd.Timestamp(pyr["first_ts"]) + pd.Timedelta(hours=4 + 9)).strftime("%m-%d %H시")
+                fk = " " + (pd.Timestamp(pyr["first_ts"]) + _bar_td() + pd.Timedelta(hours=9)).strftime("%m-%d %H시")
             tp_s = "✅ 도달" + fk
-            py_s = (f"🔔 지금 +{qs}개 → 손절 {p(stop_next)}" if pyr.get("now")
-                    else "도달함(놓쳤으면 건너뛰기)")
+            py_s = ("-" if not pyr_ok else (f"🔔 +{qs}개 체결 확인 → 손절 {p(stop_next)}" if pyr.get("now")
+                                           else "도달함(놓쳤으면 건너뛰기)"))
         else:
             tp_s = f"{p(tp1)} ({(tp1 - now_p) / now_p * 100:+.1f}%)"
-            py_s = (f"🔔 지금 +{qs}개 → 손절 {p(add_stop)}" if hit_tp else f"목표1에 +{qs}개 → 손절 {p(add_stop)}")
+            py_s = ("-" if not pyr_ok else
+                    (f"🔔 지금 +{qs}개(내 진입 수량 ½) · 손절 본전" if hit_tp else f"목표1에 +{qs}개(내 진입 수량 ½) · 손절 본전 → 추적"))
         row.update({"👉 할 일": act, "_act": lng,
                     "손익": (f"{rn:+.2f}R ({sg * (now_p - ent) / ent * 100:+.1f}%)" if rn is not None else "-"),
                     "진입가": p(ent),
                     "🛑 손절가": p(stop_next) + (" 추적" if stage >= 1 else "") + f" ({(stop_next - now_p) / now_p * 100:+.1f}%)",
                     "🎯 목표1": tp_s, "➕ 불타기": py_s,
-                    "⏱ 기한·청산": f"{end_kst:%m-%d %H}시", "_left": f"{left * 4 / 24:.1f}일 남음", "_rn": rn})
+                    "⏱ 기한·청산": f"{end_kst:%m-%d %H}시", "_left": f"{left * _bar_h() / 24:.1f}일 남음", "_rn": rn})
         rows.append(row); need.append(act != "그대로"); urg.append(u)
-    rank = [0 if urg[i] else (1 if rows[i].get("_closed") else (2 if need[i] else 3)) for i in range(len(rows))]
+    # v35.9: 급한 일 → 보유 중 할 일 → 최근 정리 → 그대로 (예전엔 정리된 기록이 할 일보다 위에 있었음)
+    rank = [0 if urg[i] else (2 if rows[i].get("_closed") else (1 if need[i] else 3)) for i in range(len(rows))]
     order = sorted(range(len(rows)), key=lambda i: (rank[i], -rows[i].get("_ck", 0.0), i))   # 청산은 최근 것 먼저
-    cols = ["👉 할 일", "코인", "손익", "진입가", "🛑 손절가", "🎯 목표1", "➕ 불타기", "수량", "⏱ 기한·청산",
+    cols = ["👉 할 일", "코인", "손익", "진입가", "🛑 손절가", "🎯 목표1", "수량", "⏱ 기한·청산",
             "_long", "_rn", "_closed", "_act", "_left"]
     df = pd.DataFrame([rows[i] for i in order]).reindex(columns=cols)
     return df, [need[i] for i in order], [urg[i] for i in order]
@@ -1331,7 +1404,7 @@ def manage_table_html(df: "pd.DataFrame", need: list, urgent: list) -> str:
     """v35.4 PC용 관리표(HTML): 칸 안에서 줄바꿈해 가로 스크롤 없이 한눈에. 괄호 안 거리(%)는 작은 글씨 둘째 줄."""
     import re as _re
     e = html.escape
-    cols = ["👉 할 일", "코인", "손익", "진입가", "🛑 손절가", "🎯 목표1", "➕ 불타기", "수량", "⏱ 기한·청산"]
+    cols = ["👉 할 일", "코인", "손익", "진입가", "🛑 손절가", "🎯 목표1", "수량", "⏱ 기한·청산"]
     def two(v):   # '9.3855 (+8.2%)' → 값 + 작은 둘째 줄
         v = "" if v is None or (isinstance(v, float) and v != v) else str(v)
         m_ = _re.match(r"^(.*?) \(([^()]*)\)$", v)
@@ -1345,7 +1418,7 @@ def manage_table_html(df: "pd.DataFrame", need: list, urgent: list) -> str:
         tds = [f"<td class='a {a_cls}'>{e(str(r['👉 할 일']))}</td>", f"<td><b>{e(str(r['코인']))}</b></td>",
                f"<td class='{pl}'>{two(r.get('손익'))}</td>", f"<td>{e(str(r.get('진입가', '-')))}</td>",
                f"<td class='sl'>{two(r.get('🛑 손절가'))}</td>", f"<td class='tp'>{two(r.get('🎯 목표1'))}</td>",
-               f"<td>{e(str(r.get('➕ 불타기', '-')))}</td>", f"<td>{e(str(r.get('수량', '-')))}</td>",
+               f"<td>{e(str(r.get('수량', '-')))}</td>",
                f"<td>{e(str(r.get('⏱ 기한·청산', '-')))}" + (f"<span class='sub'>{e(r['_left'])}</span>" if isinstance(r.get('_left'), str) else "") + "</td>"]
         body.append(f"<tr class='{'closed' if r.get('_closed') else ''}'>{''.join(tds)}</tr>")
     return f"<div class='mtw'><table class='mtab'><thead><tr>{head}</tr></thead><tbody>{''.join(body)}</tbody></table></div>"
@@ -1364,7 +1437,7 @@ def manage_cards_html(df: "pd.DataFrame", need: list, urgent: list) -> str:
         act = r.get("_act") if isinstance(r.get("_act"), str) else r["👉 할 일"]
         left = r.get("_left") if isinstance(r.get("_left"), str) else ""
         items = [("진입가", r.get("진입가", "-"), ""), ("🛑 손절가", r.get("🛑 손절가", "-"), "sl"),
-                 ("🎯 목표1", r.get("🎯 목표1", "-"), "tp"), ("➕ 불타기", r.get("➕ 불타기", "-"), ""),
+                 ("🎯 목표1", r.get("🎯 목표1", "-"), "tp"),
                  ("수량(설정 기준)", r.get("수량", "-"), ""), ("⏱ 기한·청산", f'{r.get("⏱ 기한·청산", "-")}' + (f" ({left})" if left else ""), "")]
         grid = "".join(cell(k, v, c) for k, v, c in items if not (closed and str(v) in ("-", "nan")))
         out.append(f'<div class="hc {side}{" closed" if closed else ""}"><div class="hc-h"><b>{e(str(r["코인"]))}</b>'
@@ -1394,7 +1467,7 @@ def macro_strip_html(res: dict, regime=None, event_txt: str = "") -> str:
     if sc is not None:
         d7 = f.get("delta7")
         arrow = "" if d7 is None else (" ▲" if d7 > 0.1 else (" ▼" if d7 < -0.1 else ""))
-        chips.append(("", f"일봉 흐름 {sc:+.2f}{arrow}"))
+        chips.append(("", f"일봉 흐름 {sc:+.3f}{arrow}" if 0.245 <= abs(sc) < 0.255 else f"일봉 흐름 {sc:+.2f}{arrow}"))
         if bs == "롱":
             chips.append(("", "롱 다시 추천: 흐름 −0.25 위로 오면"))
         elif bs == "숏":
@@ -1410,9 +1483,33 @@ def macro_strip_html(res: dict, regime=None, event_txt: str = "") -> str:
         chips.append(("w", "출렁임 큼 → 위험 ½"))
     if event_txt:
         chips.append(("w", f"📅 {event_txt} → 위험 ½"))
+    chips.append(("", "보유 방식: 스윙 · 물타기 안 함"))
+    cr = res.get("crowd") or {}
+    if cr:
+        from crypto_market_regime import CROWD_HI
+        z = cr["z"]
+        t = (f"개미 롱 쏠림 {z:+.2f} → 롱 조심(참고)" if z > CROWD_HI else
+             f"개미 숏 쏠림 {z:+.2f} → 숏 조심(참고)" if z < -CROWD_HI else f"개미 쏠림 없음 {z:+.2f}")
+        chips.append(("", t + (" · Bitget 자료" if cr.get("src") != "Binance" else "")))
     chip_html = "".join(f'<span class="mc {c}">{e(x)}</span>' for c, x in chips)
     return (f'<div class="mstrip" style="border-left:5px solid {col}"><div class="mt" style="color:{col}">🧭 {e(rule)}</div>'
             f'{chip_html}</div>')
+
+
+STYLE_NOTE = """**단타·스윙·장기·물타기 — 지금 무엇이 맞나 (rg 시험, 2026-12-24)**
+
+같은 신호를 네 방식으로 들고 가 비교했어요. 거래당 평균 R이고, 1R은 처음 손절까지의 손실이에요.
+
+| 방식 | 2022~23 | 2024~26 |
+|---|---|---|
+| 단타 (1.5R 익절, 최대 2일) | +0.05R | +0.03R |
+| **스윙 (지금 규칙)** | **+0.48R** | **+0.48R** |
+| 장기 (넓게 추적, 최대 30일) | +0.45R | +0.38R |
+| 물타기 (−1R에서 2배, 같은 최대 손실) | +0.09R | +0.08R |
+
+- **방식 바꾸기:** 추세 세기·출렁임·변동성에 따라 방식을 바꾸는 규칙 4가지는 모두 탈락했어요. 한 기간에서 배운 답이 다른 기간에서 뒤집혔어요.
+- **물타기:** 이기는 횟수는 약 60%로 늘지만 버는 돈은 크게 줄어요. 손절이 멀어 이길 때 수익이 작아지기 때문이에요.
+- **개미 쏠림:** 개미가 내 방향으로 몰렸을 때 성적이 낮았지만 우연을 배제하지 못해 참고로만 보여줘요. 위험은 바꾸지 않아요."""
 
 
 # ---------------------------------------------------------------- v35.6 온체인 바닥선(실현가격) — v35.7 참고 정보로 낮춤
@@ -1469,7 +1566,7 @@ HOLD_EVIDENCE = ("5년 검증(Bitget 선물, 같은 매매법): **규칙대로 �
                  "Bitget 두 기간을 모두 나아지게 한 방식이 하나도 없었어요. 0.5R 넘게 밀린 거래는 롱 약 80%·숏 약 75%가 결국 손절로 끝났고, "
                  "추가 물량은 수익보다 낙폭을 더 키워요. 손절을 넓히고 물타면 더 나빴어요. "
                  "불리할 때 일찍 정리하는 것도 기간마다 엇갈려 이득이 없었어요. "
-                 "불타기(목표1에 닿을 때 처음 수량의 0.5배 추가, 같은 추적 손절로 함께 정리)는 사전 기준 두 번 통과 — v32.7부터 적용.")
+                 "목표1에서 더 사는 불타기도 지금 청산 규칙에서는 손해라 v35.11부터 권하지 않아요(목표1 뒤 평균 −0.28R).")
 
 
 def held_position_card(t: dict) -> tuple:
@@ -1479,7 +1576,7 @@ def held_position_card(t: dict) -> tuple:
     p = lambda x: fmt_price(None if x is None else float(x) * m)
     long_ = t.get("direction") == "long"
     coin = t["symbol"].split("/")[0] if m == 1 else f"{int(m)}{t['symbol'].split('/')[0]}"
-    sig_kst = (pd.Timestamp(t["signal_ts"]) + pd.Timedelta(hours=4 + 9)).strftime("%m-%d %H:%M")
+    sig_kst = (pd.Timestamp(t["signal_ts"]) + _bar_td() + pd.Timedelta(hours=9)).strftime("%m-%d %H:%M")
     title = f"{coin} {'롱' if long_ else '숏'} · {t.get('family', '')} · 신호 {sig_kst} 마감"
     if not lv:
         return title, ["상태 계산 전이에요. 잠시 뒤 다시 확인돼요."]
@@ -1493,11 +1590,11 @@ def held_position_card(t: dict) -> tuple:
         lines.append(f"🛑 손절 {p(lv['sl'])} 그대로. 목표1 {p(lv['tp1'])}에 닿으면 손절을 **진입가 {p(lv['entry'])}**로 올리기 "
                      "(트레일링 주문을 걸어 뒀다면 자동)")
     else:
-        lines.append(f"🛑 목표1 도달 → 손절은 본전 이상. 다음 4시간 손절선 **{p(lv['stop_next'])}** "
+        lines.append(f"🛑 목표1 도달 → 손절은 본전 이상. 다음 봉 손절선 **{p(lv['stop_next'])}** "
                      f"({'최고가 −' if long_ else '최저가 +'} {lv['trail']:g} ATR, 봉마다 유리한 쪽으로만 옮김). 트레일링 주문이 있으면 그대로 두기")
     pyr = lv.get("pyramid") or {}
     sz_ = pyr.get("size", 0.5)
-    if no_tp:
+    if no_tp or not _pyr_family(t):   # v35.9: 불타기는 박스 돌파·되돌림·눌림목만
         pass
     elif pyr.get("first_idx") is None:
         lines.append(f"➕ 불타기: 목표1 {p(pyr.get('level'))}에 닿으면 처음 수량의 {sz_:g}배 추가 — 목표1 가격에 "
@@ -1506,8 +1603,8 @@ def held_position_card(t: dict) -> tuple:
         lines.append(f"➕ 불타기: ✅ 방금 마감한 봉에서 목표1에 닿음 — 주문이 체결됐으면 추가분 손절도 **{p(pyr.get('add_stop'))}**부터 "
                      f"같은 추적 손절로 함께. 주문을 안 걸어 뒀다면 지금 가격이 목표1 근처일 때만 {sz_:g}배 추가, 멀어졌으면 건너뛰기")
     else:
-        fk = (pd.Timestamp(pyr["first_ts"]) + pd.Timedelta(hours=4 + 9)).strftime("%m-%d %H:%M")
-        lines.append(f"➕ 불타기: {fk} 마감 봉에서 목표1에 이미 닿음 — 추가했으면 추가분도 다음 4시간 손절선 {p(lv['stop_next'])}로 함께, "
+        fk = (pd.Timestamp(pyr["first_ts"]) + _bar_td() + pd.Timedelta(hours=9)).strftime("%m-%d %H:%M")
+        lines.append(f"➕ 불타기: {fk} 마감 봉에서 목표1에 이미 닿음 — 추가했으면 추가분도 다음 봉 손절선 {p(lv['stop_next'])}로 함께, "
                      "놓쳤으면 건너뛰기(늦게 추가하면 검증 밖)")
     if rn is not None and rn <= -0.3:
         lines.append(f"🚫 물타기·손절 {'내리기' if long_ else '올리기'}: 하지 않기 — 이만큼 밀린 {'롱' if long_ else '숏'}은 "
@@ -1515,5 +1612,5 @@ def held_position_card(t: dict) -> tuple:
     else:
         lines.append(f"🚫 물타기·손절 {'내리기' if long_ else '올리기'}: 하지 않기")
     left = max(0, lv["hmax"] - lv["held"])
-    lines.append(f"⏱ 남은 시간 {left}봉(약 {left * 4 / 24:.1f}일) — 그때까지 안 끝나면 그 봉 종가에 정리")
+    lines.append(f"⏱ 남은 시간 {left}봉(약 {left * _bar_h() / 24:.1f}일) — 그때까지 안 끝나면 그 봉 종가에 정리")
     return title, lines

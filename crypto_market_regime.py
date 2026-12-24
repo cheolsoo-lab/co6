@@ -43,7 +43,7 @@ except ImportError:
 # 0. 설정
 # --------------------------------------------------------------------------
 
-APP_VERSION = "2026-12-14 v35.10"          # 화면·검증 결과에 표시 — 새 파일이 반영됐는지 확인용
+APP_VERSION = "2026-12-24 v35.12"          # 화면·검증 결과에 표시 — 새 파일이 반영됐는지 확인용
 EXCHANGES = ["bitget", "okx", "binance"]          # 앞쪽일수록 우선 사용(Bitget = 실제 거래 거래소). 일부 거래소는 서버 지역에 따라 차단될 수 있음
 QUOTE = "USDT"
 TOP_N_BY_VOLUME = 100                             # 스캔 코인 수 = 합산 거래량 순위 상위 N개 (2년 검증: 1~100위 모든 구간 플러스)
@@ -161,6 +161,10 @@ FUNDING_CROWD = True
 FUNDING_CROWD_ANNUAL = 0.20
 FUNDING_CROWD_HOURS = 72
 FUNDING_CROWD_MULT = 0.5
+# v35.12(2026-12-24 사용자 결정): 신호 때 24시간 거래대금 300만$ 미만 코인은 위험 ½ (하한 없음은 유지)
+LOW_VOL_HALF = True
+LOW_VOL_LIMIT_USDT = 3_000_000
+LOW_VOL_RISK_MULT = 0.5
 # v32.9: 추세 눌림목 × 코인 흔들림 상위 1/3 건너뛰기 (사용자 결정 2026-11-10, ct_prereg.txt)
 #   흔들림 = 4시간봉 84개(14일) 평균 진폭(ATR) ÷ 가격, 신호 봉 시각에 스캔한 코인끼리 순위.
 #   5년 재현: 6해 모두 나쁨(상위 1/3 −0.07R vs 나머지 +0.30R), 사이클 교차 계좌 같은 낙폭 A +57→+75% · B +83→+109%,
@@ -255,6 +259,7 @@ def coin_group(symbol: str) -> str:
 PRIORITY_TAGS: set = set()                        # 이 표시가 붙은 신호를 먼저 보여줌
 FILTER_TAGS: set = set()                          # 이 표시가 모두 붙은 돌파 신호만 추천
 LAB_CONFIG_FILE = "lab_config.json"
+SETTINGS_FILE = "app_settings.json"                # v35.11: 계좌 잔고·위험 % 등 화면 설정(새로 접속해도 유지)
 TAG_LABELS = {"squeeze": "변동성 수축", "htf_align": "일봉 방향 일치", "alt_strong": "알트 지수 대비 강함",
               "btc_strong": "BTC 대비 강함", "strong_close": "강한 마감", "obv_accum": "거래량 흐름(OBV) 매집"}
 ST_PERIOD, ST_MULT = 10, 3.0   # ATR 추적선(슈퍼트렌드): 트레이딩뷰 기본값과 같음
@@ -333,7 +338,7 @@ def apply_liquidity_cap(sizing: Dict, vol24h: Optional[float], cap_pct: Optional
 def calculate_position_size(entry: float, sl: float, risk_cfg: RiskConfig) -> Dict:
     """RR이 아무리 좋아도 '얼마를 걸지'는 항상 이 공식으로만 결정합니다.
     포지션 크기 = (계좌잔고 * 리스크%) / |entry - sl|
-    → SL에 닿아도 계좌 손실이 risk_per_trade_pct를 넘지 않도록 강제."""
+    → 손절 가격까지의 손실이 risk_per_trade_pct. 수수료·슬리피지는 따로라 실제 손실은 평균 약 1.08배(5년 자료)."""
     risk_amount = risk_cfg.account_balance * (risk_cfg.risk_per_trade_pct / 100)
     per_unit_risk = abs(entry - sl)
     if per_unit_risk <= 0:
@@ -341,6 +346,22 @@ def calculate_position_size(entry: float, sl: float, risk_cfg: RiskConfig) -> Di
     size = risk_amount / per_unit_risk
     notional = size * entry
     return {"size": size, "risk_amount": risk_amount, "notional": notional}
+
+
+def pick_setups(cands: List["CoinSetup"], risk_cfg: "RiskConfig") -> Tuple[List["CoinSetup"], List["CoinSetup"]]:
+    """v35.11: 엔진과 화면이 함께 쓰는 최종 고르기 → (새로 들어갈 후보, 이미 그 코인을 보유 중이라 건너뛸 신호).
+    코인당 하나(위험 배수·손익비 높은 쪽), 보유 중 코인은 동시 추천 칸을 쓰지 않음, 나머지는 방향별 개수 제한.
+    (v35.9에서 엔진에만 넣어 화면은 전체 후보에서 다시 골랐고, 같은 코인이 두 장 나오거나 보유 코인이 칸을 차지했음)"""
+    best: Dict = {}
+    for x in cands:
+        if getattr(x, "health", "") == "paused":
+            continue
+        b = best.get(x.symbol)
+        if b is None or (x.risk_mult, x.rr_ratio) > (b.risk_mult, b.rr_ratio):
+            best[x.symbol] = x
+    held = [x for x in best.values() if x.already_tracked or x.opposite_tracked]
+    free = [x for x in best.values() if not (x.already_tracked or x.opposite_tracked)]
+    return (cap_correlated_exposure(free, risk_cfg) if free else []), held
 
 
 def cap_correlated_exposure(setups: List["CoinSetup"], risk_cfg: RiskConfig,
@@ -1421,6 +1442,9 @@ class CoinSetup:
     chop_value: Optional[float] = None  # v32.6: 신호 봉의 시장 출렁임 지수
     funding_f3: Optional[float] = None  # v35: 신호 봉 마감까지 최근 3일 펀딩 평균(8시간 기준 연환산, 0.2 = 20%)
     funding_crowd: bool = False         # v35: 내 방향으로 펀딩 쏠림(롱 > +20% · 숏 < -20%)
+    low_vol_half: bool = False          # v35.12: 24시간 거래대금 300만$ 미만 — 위험 ½
+    crowd_z: Optional[float] = None     # v35.12: 개미 쏠림 × 내 방향(+ = 개미가 내 편). 기록만
+    crowd_src: str = ""
     funding_half: bool = False          # v35: 펀딩 쏠림 — 위험 ½
     kelly_w: float = 1.0                # v35.2: 유형별 켈리 비중
     already_tracked: str = ""           # v30.2: 같은 코인·방향 추적 기록이 진행 중이면 그 설명
@@ -1654,6 +1678,72 @@ def funding_3d(exchange_id: str, symbol: str, at: Optional[pd.Timestamp] = None)
         return float(np.mean([r[1] for r in rows]) * (8.0 / ih) * 3 * 365)
     except Exception:
         return None
+
+
+# v35.12: 개미 쏠림 온도계 — 표시·기록만, 위험·추천에는 안 씀 (rg·hc 2026-12-24: 4칸은 통과, 확인 시험 6개 중 3개 탈락)
+CROWD_COINS = ("BTC", "ETH", "NEAR", "ZEC", "SOL", "STRK", "XRP", "SUI", "BNB", "ENA", "S", "UNI", "MAGIC", "WLD", "W", "CFX", "AVAX",
+               "DOGE", "ONDO", "TAO", "FIL", "PUMP", "ADA", "APT", "FET", "MUBARAK", "TRX", "LUMIA", "CKB", "1000PEPE")
+CROWD_BITGET = ("BTC", "ETH", "ZEC", "SOL", "STRK", "XRP", "WLD", "ONDO")   # Bitget이 비율을 주는 코인(2026-12-24 확인)
+CROWD_HI = 0.158          # 5년 거래의 상위 1/3 경계 (개미가 내 방향으로 몰림)
+CROWD_MIN_COINS = 8
+_CROWD_CACHE: Dict[str, tuple] = {}
+
+
+def crowd_z(ratios: List[float]) -> Optional[float]:
+    """개인 계좌 롱숏비 기록(오래된 것 → 최근, 약 30일)의 마지막 값이 평소보다 몇 표준편차 롱 쪽인가(로그)."""
+    a = np.log(np.array([r for r in ratios if r and r > 0], dtype=float))
+    if len(a) < 20:
+        return None
+    sd = float(a.std(ddof=1))
+    return float((a[-1] - a.mean()) / sd) if sd > 0 else None
+
+
+def _crowd_binance(coin: str) -> Optional[float]:
+    r = requests.get("https://fapi.binance.com/futures/data/globalLongShortAccountRatio", timeout=8,
+                     params={"symbol": f"{coin}USDT", "period": "4h", "limit": 180})
+    d = r.json()
+    if not isinstance(d, list) or len(d) < 90:
+        return None
+    return crowd_z([float(x["longShortRatio"]) for x in sorted(d, key=lambda x: int(x["timestamp"]))])
+
+
+def _crowd_bitget(coin: str) -> Optional[float]:
+    r = requests.get("https://api.bitget.com/api/v2/mix/market/account-long-short", timeout=8,
+                     params={"symbol": f"{coin}USDT", "period": "1Dutc"})
+    d = (r.json() or {}).get("data") or []
+    return crowd_z([float(x["longShortAccountRatio"]) for x in sorted(d, key=lambda x: int(x["ts"]))])
+
+
+def crowd_thermo() -> Optional[Dict]:
+    """개미(전체 계좌) 쏠림: 30개 코인 평균 z. + = 롱 쏠림, − = 숏 쏠림. 30분 캐시. 모두 실패하면 None(추천에는 영향 없음).
+    Binance가 검증에 쓴 자료. 막힌 지역(해외 서버 등)이면 Bitget 비율로 대신하고 출처를 표시."""
+    hit = _CROWD_CACHE.get("v")
+    if hit and time.time() - hit[0] < 1800:
+        return hit[1]
+    from concurrent.futures import ThreadPoolExecutor
+    out = None
+    for src, fn in (("Binance", _crowd_binance), ("Bitget", _crowd_bitget)):
+        def one(c, fn=fn):
+            try:
+                return fn(c)
+            except Exception:
+                return None
+        if one("BTC") is None:      # 막혀 있으면 30번 두드리지 않고 다음 출처로
+            continue
+        if src == "Bitget":         # 이 주소는 초당 1번 제한 → 주는 코인 8개만 천천히
+            z = []
+            for c_ in CROWD_BITGET:
+                time.sleep(1.1)
+                z.append(one(c_))
+        else:
+            with ThreadPoolExecutor(5) as ex_:
+                z = list(ex_.map(one, CROWD_COINS))
+        z = [v for v in z if v is not None]
+        if len(z) >= (CROWD_MIN_COINS if src == "Binance" else 5):
+            out = {"z": float(np.mean(z)), "n": len(z), "src": src, "at": str(utc_now())[:16]}
+            break
+    _CROWD_CACHE["v"] = (time.time(), out)
+    return out
 
 
 # v35.1: 'ETF 이후 30일 되돌림' 전진 시험 (사전 등록 rev_prereg.txt, 2026-11-19). 기록·표시만, 매매에 안 씀.
@@ -3276,6 +3366,12 @@ def calendar_risk_mult(setup: "CoinSetup") -> float:
     return SUNDAY_RISK_MULT if entry_kst(setup).weekday() == 6 else 1.0
 
 
+def low_vol_risk_mult(setup: "CoinSetup") -> float:
+    """v35.12: 24시간 거래대금이 300만$ 미만이면 위험 ½. 거래대금을 모르면(None·0) 줄이지 않음 — 스캔 단계에서 0은 이미 제외."""
+    v = getattr(setup, "vol24h", None)
+    return LOW_VOL_RISK_MULT if LOW_VOL_HALF and v and 0 < v < LOW_VOL_LIMIT_USDT else 1.0
+
+
 def chop_index(df: pd.DataFrame, n: int = CHOP_N) -> pd.Series:
     """Choppiness Index = 100 × log10(n봉 진폭 합 ÷ n봉 최고−최저) ÷ log10(n). 높을수록 출렁임(방향 없음), 낮을수록 추세."""
     h, l, c = df["high"].astype(float), df["low"].astype(float), df["close"].astype(float)
@@ -3870,7 +3966,7 @@ _FILE_LOCK = threading.RLock()
 
 def cloud_files() -> List[str]:
     return [TRACK_FILE, LAB_REF_FILE, LAB_CONFIG_FILE, MACRO_VAL_FILE, TRADE_LOG_FILE, HISTORY_FILE, PORT_LOG_FILE,
-            LT_LOG_FILE, SKIP_TRACK_FILE, SHADOW_TRACK_FILE, OLD_EXIT_TRACK_FILE, MACRO_TRACK_FILE]
+            LT_LOG_FILE, SKIP_TRACK_FILE, SHADOW_TRACK_FILE, OLD_EXIT_TRACK_FILE, MACRO_TRACK_FILE, SETTINGS_FILE]
 
 
 def _check_cloud_config(tok: Optional[str], gid: Optional[str]) -> Optional[str]:
@@ -3968,6 +4064,41 @@ def _merge_tracks(local_txt: str, remote_txt: str) -> str:
     return json.dumps(sorted(merged.values(), key=lambda t: str(t.get("created", ""))), ensure_ascii=False)
 
 
+def _merge_settings(local_txt: str, remote_txt: str) -> str:
+    """v35.11: 화면 설정은 더 최근에 바꾼 쪽이 남음(PC·폰)."""
+    def _l(t):
+        try:
+            v = json.loads(t)
+            return v if isinstance(v, dict) else {}
+        except Exception:
+            return {}
+    a, b = _l(local_txt), _l(remote_txt)
+    return json.dumps(b if float(b.get("ts") or 0) > float(a.get("ts") or 0) else a, ensure_ascii=False)
+
+
+def load_app_settings() -> Dict:
+    """저장된 화면 설정. 없거나 깨졌으면 {} (범위를 벗어난 값은 버림)."""
+    lim = {"balance": (10.0, 1e9), "risk_pct": (0.1, 3.0), "max_total": (1.0, 20.0), "max_n": (1, 15)}
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            raw = json.load(f)
+        return {k: type(lo)(raw[k]) for k, (lo, hi) in lim.items() if k in raw and lo <= float(raw[k]) <= hi}
+    except Exception:
+        return {}
+
+
+def save_app_settings(values: Dict) -> bool:
+    """화면에서 값을 바꿨을 때만 저장."""
+    try:
+        with _FILE_LOCK:
+            with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+                json.dump({**load_app_settings(), **values, "ts": time.time()}, f, ensure_ascii=False)
+        return True
+    except Exception as e:
+        print(f"[warn] 화면 설정 저장 실패: {e}")
+        return False
+
+
 def cloud_restore() -> str:
     """시작할 때 Gist의 기록을 내려받음. 실전 추적은 합치고, 나머지는 이 컴퓨터에 파일이 없을 때만 받음."""
     if not CLOUD["enabled"]:
@@ -3991,6 +4122,8 @@ def cloud_restore() -> str:
                 text = _merge_port_log(local, remote)
             elif path == LT_LOG_FILE and local.strip():
                 text = _merge_lt_log(local, remote)
+            elif path == SETTINGS_FILE and local.strip():
+                text = _merge_settings(local, remote)
             elif path in (TRADE_LOG_FILE, HISTORY_FILE) and local.strip():
                 text = _merge_csv_rows(local, remote)
             elif local.strip():
@@ -4028,7 +4161,7 @@ def cloud_pull(min_interval: float = 120.0) -> str:
         for path, fn in ((TRACK_FILE, _merge_tracks), (PORT_LOG_FILE, _merge_port_log), (LT_LOG_FILE, _merge_lt_log),
                          (SKIP_TRACK_FILE, _merge_tracks), (SHADOW_TRACK_FILE, _merge_tracks),
                          (OLD_EXIT_TRACK_FILE, _merge_tracks), (MACRO_TRACK_FILE, _merge_tracks),
-                         (TRADE_LOG_FILE, _merge_csv_rows), (HISTORY_FILE, _merge_csv_rows)):
+                         (TRADE_LOG_FILE, _merge_csv_rows), (HISTORY_FILE, _merge_csv_rows), (SETTINGS_FILE, _merge_settings)):
             name = os.path.basename(path)
             remote = files.get(name, "")
             if not remote.strip() or CLOUD["remote_hashes"].get(name) == _sha(remote):
@@ -4107,7 +4240,7 @@ def cloud_sync(force: bool = False, min_interval: float = 60.0) -> str:
         merge_fns = {TRACK_FILE: _merge_tracks, PORT_LOG_FILE: _merge_port_log, LT_LOG_FILE: _merge_lt_log,
                      SKIP_TRACK_FILE: _merge_tracks, SHADOW_TRACK_FILE: _merge_tracks,
                      OLD_EXIT_TRACK_FILE: _merge_tracks, MACRO_TRACK_FILE: _merge_tracks,
-                     TRADE_LOG_FILE: _merge_csv_rows, HISTORY_FILE: _merge_csv_rows}
+                     TRADE_LOG_FILE: _merge_csv_rows, HISTORY_FILE: _merge_csv_rows, SETTINGS_FILE: _merge_settings}
         if any(p in changed for p in merge_fns):
             gfiles = _gist_files()
             for path, fn in merge_fns.items():
@@ -4232,6 +4365,9 @@ def track_new_setups(setups: List[CoinSetup], tracks: List[Dict], per_family: bo
                        # v35: 펀딩 쏠림 기록 (실전에서 쏠림 거래 성적을 따로 보기 위함)
                        "funding_f3": (None if getattr(x, "funding_f3", None) is None else float(x.funding_f3)),
                        "funding_crowd": bool(getattr(x, "funding_crowd", False)),
+                       # v35.12: 개미 쏠림·거래대금 기록 (실전에서 따로 성적을 보기 위함)
+                       "crowd_z": getattr(x, "crowd_z", None), "crowd_src": getattr(x, "crowd_src", ""),
+                       "vol24h": (float(x.vol24h) if getattr(x, "vol24h", None) else None),
                        # v35.9: 자동 중지 신호(진입 대상 아님) 표시 · 기록 당시 이벤트 위험 ½ 여부(관리표 수량 계산용)
                        "paused": is_p, "event_half": bool(_event_now_safe())})
         active_all.add(sl_)
@@ -4244,6 +4380,12 @@ def track_new_setups(setups: List[CoinSetup], tracks: List[Dict], per_family: bo
 def update_tracks(tracks: List[Dict], loaded: Dict[str, tuple]) -> None:
     """진행 중인 추적 기록의 결과를 실제 완성봉으로 다시 계산 (과거 검증과 같은 체결·청산 규칙).
     '추천대로 모두 진입했다면'을 가정한 결과라 실제 체결과는 조금 다를 수 있음."""
+    for t in tracks:     # v35.12: 예전 '직접 추가' 기록은 위험 배수가 1로 고정돼 관리표 수량이 크게 나왔음 → 한 번만 고침
+        if t.get("recovered") and not t.get("rm_v") and t.get("status") in ACTIVE_TRACK:
+            try:
+                t["risk_mult"], t["rm_v"] = signal_risk_mult(t), 1
+            except Exception:
+                pass
     for t in tracks:
         if t["status"] not in ACTIVE_TRACK:
             continue
@@ -4367,6 +4509,33 @@ def find_recent_signals(symbol: str, lookback: int = 18) -> List[Dict]:
     return out
 
 
+def signal_risk_mult(sig: Dict) -> float:
+    """v35.12: '직접 추가' 기록의 위험 배수 — 추천 카드와 같은 규칙(유형 비중·켈리·일요일·출렁임·펀딩·저거래대금)을 신호 시각 기준으로.
+    거래대금은 지금 값으로 판단. 조회에 실패한 규칙은 건너뜀(자동 방어·승격·발표 ½은 그때 상태를 알 수 없어 빠짐)."""
+    from types import SimpleNamespace
+    bias, fam = sig["bias"], sig.get("family") or SETUP_FAMILY.get(sig["bias"], "")
+    x = SimpleNamespace(bias=bias, signal_ts=sig.get("signal_ts"), symbol=sig["symbol"], vol24h=None)
+    m = TRIAL_RISK_MULT if fam in TRIAL_FAMILIES else FIXED_FAMILY_RISK.get(fam, NEW_FAMILY_RISK.get(fam, 1.0))
+    if FAMILY_KELLY_ON:
+        m *= FAMILY_KELLY.get(fam, 1.0)
+    m *= calendar_risk_mult(x)
+    try:
+        info = market_chop_info(LAST_LOADED) if LAST_LOADED else None
+        if info and str(pd.Timestamp(x.signal_ts)) in (info.get("series") or {}):
+            m *= chop_risk_mult(x, info)[0]
+    except Exception:
+        pass
+    try:
+        perp = sig.get("perp") or f"{sig['symbol']}:{QUOTE}"
+        x.vol24h = bitget_perp_volumes().get(perp)
+        m *= low_vol_risk_mult(x)
+        if FUNDING_CROWD and funding_crowded(funding_3d("bitget", perp, pd.Timestamp(x.signal_ts) + pd.Timedelta(TIMEFRAME)), bias):
+            m *= FUNDING_CROWD_MULT
+    except Exception:
+        pass
+    return float(m)
+
+
 def add_recovered_track(sig: Dict) -> str:
     """v30.2: find_recent_signals로 찾은 신호를 실전 추적에 넣음(같은 신호가 이미 있으면 그대로). 바로 계산·저장·클라우드 올림."""
     tracks = load_tracks()
@@ -4378,7 +4547,7 @@ def add_recovered_track(sig: Dict) -> str:
            "tp1": sig["tp1"], "atr": sig["atr"], "is_chase": False, "market": True, "tags": ["직접 추가"],
            "created": str(utc_now()), "status": "대기", "R": None, "group": coin_group(sig["symbol"]), "tier": "",
            "frac": sig.get("frac"), "trail": sig.get("trail"), "hold": sig.get("hold"),
-           "perp": sig.get("perp", ""), "mult": int(sig.get("mult") or 1), "risk_mult": 1.0, "recovered": True}
+           "perp": sig.get("perp", ""), "mult": int(sig.get("mult") or 1), "risk_mult": signal_risk_mult(sig), "recovered": True, "rm_v": 1}
     update_tracks([rec], {})
     _save_tracks([rec])
     cloud_sync(force=True)
@@ -4389,6 +4558,8 @@ def add_recovered_track(sig: Dict) -> str:
 #   검증: 같은 최대 낙폭 연수익 전 신호 6/6 · 수동 6/6(두 번 독립 통과, 거래당 +0.43 → +0.51R). 같은 개수를 무작위 시점에 넣으면 3/6 · 1/6.
 #   예전 '+1R 종가에 0.5% 추가'는 5/6 · 5/6이라 미통과 → 바꿈.
 PYRAMID_SIZE = 0.5
+PYRAMID_ON = False   # v35.11 사용자 결정(2026-12-23): 불타기 권고 끔. v34에서 추적이 0.5 ATR로 좁아진 뒤 목표1 뒤 평균 −0.28R
+#   (jm·fs: 앱 전체 규칙을 켜도 끈 쪽이 4칸 모두 높음, 40/40). 결과 계산(pyr_R)은 비교용으로만 계속 남김
 
 
 def _live_state(st_: Dict, df: pd.DataFrame, t: Dict) -> Dict:
@@ -4459,8 +4630,8 @@ def tracking_summary(tracks: List[Dict], ref: Optional[Dict] = None) -> tuple:
     pyr_ = [t for t in tracks if t["status"] == "종료" and "pyr_hit" in t]
     if pyr_:
         hits_ = [t for t in pyr_ if t.get("pyr_hit")]
-        notes.append(f"➕ 불타기(목표1 0.5배, v32.7) 실전 계산: 종료 {len(pyr_)}건 중 목표1 도달 {len(hits_)}건 · "
-                     f"추가분 합계 {sum(t.get('pyr_R') or 0 for t in hits_):+.2f}R (처음 위험 기준, 추천대로 모두 넣었다고 가정)")
+        notes.append(f"➕ 불타기 비교 기록(v35.11부터 권고 안 함): 종료 {len(pyr_)}건 중 목표1 도달 {len(hits_)}건 · "
+                     f"추가분 합계 {sum(t.get('pyr_R') or 0 for t in hits_):+.2f}R (처음 위험 기준, 넣었다고 가정)")
     if by_grp:
         notes.append("그룹별 종료 거래: " + " · ".join(f"{g} {len(v)}건 평균 {np.mean(v):+.2f}R" for g, v in sorted(by_grp.items())))
     by_tier = {}
@@ -4737,6 +4908,7 @@ def run_analysis(risk_cfg: Optional[RiskConfig] = None, progress_cb=None) -> Dic
         print(f"[warn] 실전 추적 갱신 실패: {e}")
     ref_ = load_lab_reference()
     promoted = {fam: family_promoted(tracks, ref_, fam) for fam in set(TRIAL_FAMILIES) | set(NEW_FAMILY_RISK)}
+    crowd_info = crowd_thermo()
     chop_info = None
     try:  # v32.6 시장 출렁임 지수(위험 ½ 규칙)
         chop_info = market_chop_info(LAST_LOADED)
@@ -4791,6 +4963,13 @@ def run_analysis(risk_cfg: Optional[RiskConfig] = None, progress_cb=None) -> Dic
         if FUNDING_CROWD and getattr(x, "funding_crowd", False):   # v35: 펀딩 쏠림 위험 ½(사용자 결정)
             x.funding_half = True
             x.risk_mult *= FUNDING_CROWD_MULT
+        if crowd_info:                                         # v35.12: 표시·기록만
+            x.crowd_z = crowd_info["z"] * (-1 if x.bias.endswith("short") else 1)
+            x.crowd_src = crowd_info["src"]
+        lm_ = low_vol_risk_mult(x)                             # v35.12: 저거래대금 위험 ½(사용자 결정)
+        if lm_ != 1.0:
+            x.low_vol_half = True
+            x.risk_mult *= lm_
         x.vol_skip, x.vol_rank, x.vol_pct, x.vol_line = vol_skip_check(x, vol_info)   # v32.9
     skipped = [x for x in all_setups if x.vol_skip]            # v32.9: 추천에서 빼고 그림자 기록만
     all_setups = [x for x in all_setups if not x.vol_skip]
@@ -4798,17 +4977,14 @@ def run_analysis(risk_cfg: Optional[RiskConfig] = None, progress_cb=None) -> Dic
     paused = [x for x in all_setups if x.health == "paused"]
     # v35.9: 같은 코인에 신호가 둘 이상이면 하나만(검증 규칙: 코인당 한 포지션) — 위험 배수(켈리 등)·손익비 높은 쪽.
     # 예전엔 둘 다 카드로 보여 둘 다 들어갈 수 있었고, 추적은 하나만 됐음
-    best_: Dict = {}
-    for x in active:
-        b_ = best_.get(x.symbol)
-        if b_ is None or (x.risk_mult, x.rr_ratio) > (b_.risk_mult, b_.rr_ratio):
-            best_[x.symbol] = x
-    dup_ids = {id(x) for x in active if best_[x.symbol] is not x}
-    active = [x for x in active if id(x) not in dup_ids]
     # v35.9: 이미 그 코인을 보유 중이라 '건너뛰기'로 안내할 신호는 동시 추천 개수 칸을 쓰지 않음
-    held_ = [x for x in active if x.already_tracked or x.opposite_tracked]
-    free_ = [x for x in active if not (x.already_tracked or x.opposite_tracked)]
-    setups = (cap_correlated_exposure(free_, risk_cfg) if free_ else []) + held_
+    free_, held_ = pick_setups(active, risk_cfg)
+    setups = free_ + held_
+    _best: Dict = {}
+    for x in active:
+        if x.symbol not in _best or (x.risk_mult, x.rr_ratio) > (_best[x.symbol].risk_mult, _best[x.symbol].rr_ratio):
+            _best[x.symbol] = x
+    dup_ids = {id(x) for x in active if _best[x.symbol] is not x}
     # v29.5: 코인별 최종 결과 + 비교용 지문 (PC·폰에서 결과가 다를 때 어디서 갈렸는지 바로 보이게)
     cs = stats.get("coin_status") or {}
     fin_ids = {id(x) for x in setups}
@@ -4934,7 +5110,7 @@ def run_analysis(risk_cfg: Optional[RiskConfig] = None, progress_cb=None) -> Dic
         print(f"[warn] FOMC 참고 계산 실패: {e}")
     return {"regime": regime, "breaker": breaker, "setups": setups, "all_setups": all_setups, "health": health,
             "vol_skipped": skipped, "shadow_new": shadow_new, "macro_blocked": mb_new, "onchain": onchain,
-            "direction": direction, "event_drift": event_drift, "market_chop": chop_info,
+            "direction": direction, "event_drift": event_drift, "market_chop": chop_info, "crowd": crowd_info,
             "trial": {fam: ("승격" if promoted.get(fam) else "시험 운용") for fam in TRIAL_FAMILIES},
             "new_families": {**{fam: ("정상 위험" if promoted.get(fam) else "위험 절반") for fam in NEW_FAMILY_RISK},
                              **{fam: f"위험 {v:g}배 고정" for fam, v in FIXED_FAMILY_RISK.items()},

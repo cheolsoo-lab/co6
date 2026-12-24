@@ -69,7 +69,7 @@ try:
     _WIDE = {"width": "stretch"} if tuple(int(x) for x in st.__version__.split(".")[:2]) >= (1, 50) else {"use_container_width": True}
 except Exception:
     _WIDE = {"use_container_width": True}
-APP_VERSION = "2026-12-14 v35.10"    # 엔진(crypto_market_regime.APP_VERSION)과 항상 같은 값으로 올릴 것
+APP_VERSION = "2026-12-24 v35.12"    # 엔진(crypto_market_regime.APP_VERSION)과 항상 같은 값으로 올릴 것
 st.title("▲")
 _engine_ver = getattr(cmr, "APP_VERSION", None)
 st.caption(f"Bitget 선물용 · 스윙 신호 · 참고용(자동 주문 아님) · 버전 {APP_VERSION}")
@@ -123,18 +123,34 @@ if "pending_tsm" in st.session_state:
     st.session_state["tsm_on"] = st.session_state.pop("pending_tsm")
 
 # ---------------------------------------------------------------- 설정
+_saved = cmr.load_app_settings()             # v35.11: 잔고·위험 %를 파일(+Gist)에 저장 — 예전엔 새로 접속할 때마다 300 USDT로 돌아갔음
+for _k, _d in (("balance", 300.0), ("risk_pct", 1.0), ("max_total", 12.0), ("max_n", 12)):
+    if _k not in st.session_state:
+        st.session_state[_k] = _saved.get(_k, _d)
+
+
+def _save_settings() -> None:
+    cmr.save_app_settings({k: st.session_state[k] for k in ("balance", "risk_pct", "max_total", "max_n")})
+
+
+if "balance" not in _saved:
+    st.warning(f"⚠️ 계좌 잔고가 아직 저장되지 않아 **{st.session_state['balance']:,.0f} USDT**로 수량을 계산해요. "
+               "실제 잔고와 다르면 위험도 그만큼 달라져요. '⚙️ 설정'에서 실제 잔고를 넣어 주세요(한 번 넣으면 저장돼요).")
 with st.expander("⚙️ 설정"):
     c1, c2 = st.columns(2)
-    balance = c1.number_input("계좌 잔고 (USDT)", min_value=10.0, value=300.0, step=50.0, key="balance")
-    risk_pct = c2.number_input("트레이드당 리스크 (%)", min_value=0.1, max_value=3.0, value=1.0, step=0.1,
-                               key="risk_pct", help="손절가에 닿았을 때 잃는 금액이 계좌의 몇 %인지")
+    if "balance" not in _saved and st.button("지금 값이 실제 잔고예요 (저장)"):
+        _save_settings()
+        st.rerun()
+    balance = c1.number_input("계좌 잔고 (USDT)", min_value=10.0, step=10.0, key="balance", on_change=_save_settings)
+    risk_pct = c2.number_input("트레이드당 리스크 (%)", min_value=0.1, max_value=3.0, step=0.1,
+                               key="risk_pct", on_change=_save_settings, help="손절가에 닿았을 때 잃는 금액이 계좌의 몇 %인지")
     c3, c4 = st.columns(2)
-    max_total = c3.number_input("총 리스크 상한 (%)", min_value=1.0, max_value=20.0, value=12.0, step=0.5,
-                                key="max_total",
+    max_total = c3.number_input("총 리스크 상한 (%)", min_value=1.0, max_value=20.0, step=0.5,
+                                key="max_total", on_change=_save_settings,
                                 help="동시에 들고 있는 모든 포지션이 한꺼번에 손절될 때 잃는 합계 상한")
     open_pos = c4.number_input("지금 보유 중인 포지션 수", min_value=0, max_value=30, value=0, step=1,
                                key="open_pos", help="프로그램은 거래소 계좌를 볼 수 없어서 직접 입력해야 정확해요")
-    max_n = st.slider("같은 방향 동시 추천 최대 개수", 1, 15, 12, key="max_n",
+    max_n = st.slider("같은 방향 동시 추천 최대 개수", 1, 15, key="max_n", on_change=_save_settings,
                       help="알트코인은 BTC와 같이 움직여서, 같은 방향을 많이 잡아도 분산이 잘 안 됩니다")
     c5, c6 = st.columns(2)
     top_n = c5.slider("스캔 코인 수 (Bitget 선물 거래대금 순위)", 10, 150, 100, key="top_n",
@@ -668,6 +684,7 @@ with st.expander("🧭 거시 자세히 보기"):
     _t1, _t2, _t3, _t4 = st.tabs(["방향·규칙", "흐름 차트", "세부 근거", "⛏ 온체인 바닥선"])
     with _t1:
         st.markdown(L.direction_html(res.get("direction") or {}, res.get("macro_filter")), unsafe_allow_html=True)
+        st.markdown(L.STYLE_NOTE)
     with _t2:
         _flow_html = L.flow_summary_html(regime)
         if _flow_html:
@@ -763,6 +780,17 @@ def _needs_page_reload() -> bool:
             or st.session_state.get("shown_asof") != r0.get("asof_utc"))
 
 
+def _held_note(held_sig: list) -> None:
+    """v35.11: 이미 진행 중인 코인의 신호와, 앱 기록 보유 수 ≠ 직접 넣은 보유 수를 알려줌."""
+    if held_sig:
+        st.caption("📌 이미 진행 중인 코인이라 새 진입에서 뺀 신호: " + ", ".join(
+            f"{s.symbol.split('/')[0]}({'반대 방향' if s.opposite_tracked else '같은 방향'})" for s in held_sig))
+    n_ = sum(t["status"] == "보유" and not t.get("paused") for t in cmr.load_tracks())
+    if n_ and int(open_pos) == 0:
+        st.caption(f"ⓘ 앱 기록에는 보유 {n_}개가 있는데 설정의 '지금 보유 중인 포지션 수'는 0이에요. "
+                   "실제 보유 수를 넣어야 동시 12개 한도가 맞게 계산돼요.")
+
+
 def recommendations() -> None:
     # 화면을 켜둔 채 봉이 마감되면(자동 갱신 중 감지) 전체 재분석을 위해 앱 전체를 다시 실행
     if fragment is not None and _needs_page_reload():
@@ -787,9 +815,8 @@ def recommendations() -> None:
     if _dt:
         st.caption(_dt)
     paused = [s for s in r["all_setups"] if getattr(s, "health", "") == "paused"]
-    active_all = [s for s in r["all_setups"] if getattr(s, "health", "") != "paused"]
-    with contextlib.redirect_stdout(io.StringIO()):
-        setups = cmr.cap_correlated_exposure(active_all, risk_cfg) if active_all else []
+    with contextlib.redirect_stdout(io.StringIO()):     # v35.11: 엔진과 같은 고르기(코인당 하나 · 보유 중 코인은 칸 안 씀)
+        setups, held_sig = cmr.pick_setups(r["all_setups"], risk_cfg)
     for fam_, h_ in (r.get("health") or {}).items():
         if h_.get("state") == "paused":
             st.error(f"⏸ 자동 중지: '{fam_}' 신호 — {h_['reason']}. 성과가 회복되면 자동으로 다시 추천돼요.")
@@ -803,6 +830,7 @@ def recommendations() -> None:
     waiting = sorted([s for s in alive if _wait(s)], key=L.sort_key, reverse=True)
     slots = cmr.available_slots(risk_cfg)
 
+    _held_note(held_sig)
     if store.get("live_at") is not None:
         st.caption(f"💹 가격 갱신 {kst(store['live_at'])} · {live_sec}초마다 자동")
     if slots == 0:
@@ -1165,7 +1193,7 @@ def render_held(key: str) -> None:
         st.markdown(L.manage_table_html(df_all, need, urg), unsafe_allow_html=True)
     chk = max(((t.get("checked", "") or "") for t in held), default="")
     st.caption("빨강 = 바로 할 일 · 노랑 = 할 일 · 회색 = 최근 정리됨(36시간 표시, 할 일 아래) · 손절가 = 지금 걸어 둘 손절 주문 · "
-               "불타기(박스 돌파·되돌림·눌림목만) = 목표1에 내 진입 수량의 0.5배, 목표1에 닿으면 손절은 본전 → 그 봉 마감 뒤 추적 손절"
+               "예전에 걸어 둔 불타기 역지정가 주문이 있으면 취소하세요(v35.11부터 권하지 않음) · 목표1에 닿으면 손절은 본전 → 그 봉 마감 뒤 추적 손절"
                + (f" · 실시간 가격 {kst(store['held_px']['at'])}" if live_ and store.get("held_px") else "")
                + (f" · 기록 계산 {kst(chk)}" if chk else ""))
     if not held:
@@ -1187,9 +1215,8 @@ def render_today() -> None:
     except Exception as _e:
         st.caption(f"📌 보유 포지션 표시 실패: {type(_e).__name__}: {str(_e)[:120]}")
     r = store["result"]
-    active_all = [s for s in r["all_setups"] if getattr(s, "health", "") != "paused"]
-    with contextlib.redirect_stdout(io.StringIO()):
-        setups = cmr.cap_correlated_exposure(active_all, risk_cfg) if active_all else []
+    with contextlib.redirect_stdout(io.StringIO()):     # v35.11: 엔진과 같은 고르기(코인당 하나 · 보유 중 코인은 칸 안 씀)
+        setups, held_sig = cmr.pick_setups(r["all_setups"], risk_cfg)
     _mk = lambda s: L.entry_label(s) == "진입(시장가)"
     ready = sorted([s for s in setups if s.live_status == "ready" or (s.live_status == "chase" and _mk(s))],
                    key=L.sort_key, reverse=True)
@@ -1239,6 +1266,7 @@ def render_today() -> None:
     if lev > 3:
         st.warning(f"전체 노출이 계좌의 {lev:.1f}배예요 — 신규 진입 수를 줄이세요(알트는 같이 움직임).")
     st.markdown("#### ① 오늘 진입할 신호")
+    _held_note(held_sig)
     if ready and slots > 0:
         st.caption(f"우선순위 순 · 리스크 한도 안에서 새로 잡을 수 있는 포지션 {slots}개")
         render(ready[:slots])
@@ -1429,6 +1457,7 @@ if getattr(cmr, "FUNDING_CROWD", False):
             bar_f = pd.Timedelta(cmr.TIMEFRAME)
             rows_f = [{"코인": t["symbol"].split("/")[0], "방향": "롱" if t["direction"] == "long" else "숏",
                        "신호 봉 마감(한국)": (pd.Timestamp(t["signal_ts"]) + bar_f + pd.Timedelta(hours=9)).strftime("%m-%d %H:%M"),
+                       "개미 쏠림(내 방향)": (f"{t['crowd_z']:+.2f}" if t.get("crowd_z") is not None else "—"),
                        "3일 펀딩(연)": (f"{t['funding_f3'] * 100:+.0f}%" if t.get("funding_f3") is not None else "—"),
                        "쏠림": "예" if t.get("funding_crowd") else "", "상태": t["status"],
                        "R": t.get("R") if t["status"] == "종료" else None}
@@ -1521,7 +1550,7 @@ with st.expander("🔧 추적에 안 보이는 추천 다시 찾기"):
 with st.expander("📖 용어 / 사용법"):
     st.markdown(
         "- **진입(지정가)**: 이 가격에 지정가 주문을 걸어요. 시장가로 쫓아 들어가지 않는 게 핵심입니다.\n"
-        "- **손절**: 이 가격에 닿으면 무조건 정리. 수량은 '손절 시 손실이 계좌의 리스크 %'가 되도록 계산돼 있어요.\n"
+        "- **손절**: 이 가격에 닿으면 무조건 정리. 수량은 '손절 가격까지의 손실이 계좌의 리스크 %'가 되도록 계산돼 있어요(수수료·미끄러짐을 더한 실제 손실은 평균 약 1.08배).\n"
         "- **청산 계획(v29)**: 목표1(추적 시작)에 닿아도 팔지 않고 손절을 진입가로 올림 → 이후 최고가(롱)·최저가(숏)에서 "
         "카드에 적힌 폭(v34: 세 유형 모두 0.5 ATR)만큼 되돌리면 전량 정리. 최대 보유 박스 돌파·되돌림 10일(60봉), 눌림목 20일(120봉). "
         "진입 직후 손절 주문과 트레일링 주문(활성화 가격 = 목표1, 되돌림 % = 카드 값)을 함께 걸어두면 돼요 — "
@@ -1529,9 +1558,6 @@ with st.expander("📖 용어 / 사용법"):
         "- **🔧 v34 청산 조율**: 박스 돌파·되돌림·눌림목의 손절폭은 예전의 0.75배, 목표1(추적 시작)은 돌파·눌림목 1.5배 멀리·되돌림 0.75배 가깝게, "
         "추적 0.5 ATR. 5년 검증에서 거래당 수익이 커진 대신 이기는 비율은 4건 중 1건 정도로 줄고 연패가 길어져요. "
         "같은 위험이면 손절이 가까워 수량이 약 1.33배예요. 옛 청산이었다면 어땠을지 뒤에서 같이 기록해 100건에서 한 번 비교해요.\n"
-        "- **➕ 불타기(v32.7)**: 박스 돌파·돌파 후 되돌림·추세 눌림목이 목표1에 처음 닿으면 처음 수량의 0.5배 추가. "
-        "진입할 때 목표1 가격에 역지정가 주문을 같이 걸어 두면 돼요. 추가분도 같은 추적 손절로 함께 정리. "
-        "5년 검증: 같은 최대 낙폭 연수익 전 신호 6/6·수동 6/6(두 번 통과), 거래당 +0.43 → +0.51R. 같은 개수를 무작위 시점에 넣으면 효과 없음.\n"
         "- **🔁 돌파 후 되돌림**: v35.2부터 켈리 비중 1.39배(예전 '실전 30건까지 절반'은 없앰). **📈 추세 눌림목**: 위험 ½ 고정 × 켈리 0.93.\n"
         "- **🧪 빗각 지지(v31 시험 운용)**: 일봉에서 큰 저점 → 가장 큰 양봉 고가로 각도를 잡고, 그 각도를 이후 주요 꼭짓점 6곳에 평행 복사한 선에 "
         "닿고 위에서 마감(200일선 위)하면 09시 시장가 롱. 손절 = 진입가 − 2 일봉 ATR, 목표 5R 뒤 1.5 ATR 추적, 최대 30일. 위험 ¼로 시작, "
@@ -1546,7 +1572,7 @@ with st.expander("📖 용어 / 사용법"):
         "- **🪜 간단 추천 카드(v35.3)**: 손절·진입(수량)·목표1을 가격 순서대로(진입가 대비 %·손익 금액), 그 아래 '목표1 닿으면 할 일' 한 줄과 "
         "명목·레버리지·기한 한 줄, 주의는 짧은 표시(빨강 = 꼭 확인). 주문 순서·규칙·자세한 주의는 'ⓘ 자세히'를 눌러 보기.\n"
         "- **📌 보유 포지션 관리(v35.3)**: 첫 화면 맨 위와 추천 화면에. 📱 카드/📋 표로 바꿔 보기 — 👉 지금 할 일(노란색 = 할 일 있음), "
-        "🛑 지금 걸어 둘 손절 주문(지금가 대비 거리), 🎯 목표1, ➕ 불타기(가격·수량), 진입→지금, 수량, ⏱ 기한.\n"
+        "🛑 지금 걸어 둘 손절 주문(지금가 대비 거리), 🎯 목표1, 진입→지금, 수량, ⏱ 기한.\n"
         "- **🔄 30일 되돌림 전진 시험(v35.1)**: ETF 이후 '지난 30일과 다음 30일이 반대로 움직이는지'를 2026-11-22부터 매주 코인 10개로 기록해 "
         "2027-06-16 이후 한 번 판정(규칙 고정). 기록·표시만, 매매에 안 씀. 펼침에서 '현황 계산'을 누르면 Bitget 일봉으로 계산.\n"
         "- **BTC 매매 제외 이유**: 지금 3종 매매법을 BTC에도 적용해 5년 시험한 결과 BTC 거래 자체는 플러스(2021~23 +0.09R, 2024~ +0.64R)였지만 "
@@ -1558,6 +1584,8 @@ with st.expander("📖 용어 / 사용법"):
         "통과 못 해 넣지 않음.\n"
         "- **🗓 일요일 진입(v32.1)**: 박스 돌파·돌파 후 되돌림·추세 눌림목 신호의 봉이 일요일(한국 시각)에 마감하면 위험 ½로 계산. "
         "5년 검증에서 일요일 진입만 3자료·두 사이클 모두 거래당 손해(손절 72~76%, 다른 날 56~58%). 사용자 결정으로 적용.\n"
+        "- **💧 거래대금 적음 위험 ½(v35.12)**: 24시간 Bitget 선물 거래대금이 300만$ 미만이면 신규 진입 위험 ½. 수익을 늘리는 규칙이 아니라 "
+        "급등락·체결 오차에 대한 보험이에요(같은 낙폭 연수익은 4칸 중 3칸에서 조금 낮아짐). 사용자 결정으로 적용.\n"
         "- **🌊 시장 출렁임 위험 ½(v32.6)**: 스캔한 코인들의 4시간봉 Choppiness Index(28봉) 중앙값이 52를 넘으면 "
         "박스 돌파·돌파 후 되돌림·추세 눌림목 신규 진입 위험 ½. 5년 3자료 교차 검증에서 같은 낙폭 연수익이 전 신호 6/6·수동 6/6 높고 "
         "(평균 +52%p·+21%p) 무작위 대조 20번을 모두 이김. 결과를 본 뒤 고른 기간이라 사용자 결정으로 적용.\n"
